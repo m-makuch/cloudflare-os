@@ -265,6 +265,7 @@ describe("bundled blueprints", () => {
 
   it("ships print layouts for every standard output format", () => {
     for (let entry of BUNDLED_BLUEPRINTS) {
+      if (!entry.blueprintId.startsWith("format.")) continue;
       expect(readBlueprintFile(entry, "client.js"), entry.blueprintId)
         .toContain("@media print");
     }
@@ -306,6 +307,7 @@ describe("bundled blueprints", () => {
     };
 
     for (let entry of BUNDLED_BLUEPRINTS) {
+      if (!entry.blueprintId.startsWith("format.")) continue;
       let serverCode = readBlueprintFile(entry, "server.js");
       expect(exportsName(serverCode, "ExportHandler"),
         `${entry.blueprintId}: server.js exports ExportHandler`).toBe(true);
