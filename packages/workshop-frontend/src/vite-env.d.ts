@@ -12,6 +12,10 @@ interface ImportMetaEnv {
   // The build's id, which VERSION_PATH answers as `assets` (scripts/assets-build-id.ts);
   // undefined outside a build.
   readonly ASSETS_BUILD_ID?: string;
+
+  // Comma-separated exact HTTPS origins also accepted as the dashboard in Worker issue setup, for a
+  // test deployment driven by a local dashboard. Unset in releases.
+  readonly VITE_WORKERS_ISSUE_EXTRA_DASHBOARD_ORIGINS?: string;
 }
 
 interface ImportMeta {
