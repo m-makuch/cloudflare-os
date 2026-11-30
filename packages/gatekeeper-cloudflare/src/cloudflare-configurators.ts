@@ -2,9 +2,11 @@ import { RpcTarget } from "cloudflare:workers";
 import { validateRpc } from "capnweb-validate";
 import { listAccounts } from "./cloudflare-api.js";
 import { CloudflareObservabilityApi } from "./observability-api.js";
-import type { ConfiguratorUIOption } from "@gadgets/configurator-ui";
+import type { ConfiguratorUIHierarchyPage, ConfiguratorUIOption } from "@gadgets/configurator-ui";
+import { searchNotificationWorkers } from "./notifications-api.js";
 import type {
   CloudflareAccountConfiguratorRpc,
+  CloudflareIssueAutomationConfiguratorRpc,
   CloudflareWorkerConfiguratorRpc,
   CloudflareNotificationsSetupStatus,
 } from "./configurator/cloudflare-configurator-types.js";
@@ -36,6 +38,20 @@ export class CloudflareAccountConfiguratorUI extends RpcTarget
       .filter(account => !needle || account.accountId === needle || account.accountName.toLowerCase().includes(needle))
       .slice(0, OPTION_LIMIT)
       .map(account => ({ value: account.accountId, title: account.accountName }));
+  }
+}
+
+@validateRpc()
+export class CloudflareIssueAutomationConfiguratorUI extends CloudflareAccountConfiguratorUI
+    implements CloudflareIssueAutomationConfiguratorRpc {
+  async listIssueWorkers(accountId: string, query: string, cursor: string | null): Promise<ConfiguratorUIHierarchyPage> {
+    const token = await tokenFor(this);
+    if (!token) return { items: [], unavailable: "Reconnect Cloudflare to list Workers." };
+    const { names, nextPage } = await searchNotificationWorkers(token, accountId, query, Number(cursor ?? "1"));
+    return {
+      items: names.map(name => ({ id: name, title: name, kind: "leaf" })),
+      nextCursor: nextPage === null ? null : String(nextPage),
+    };
   }
 }
 

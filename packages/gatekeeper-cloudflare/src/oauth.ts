@@ -13,6 +13,7 @@ import {
 import {
   observabilityScopesForResources, NOTIFICATIONS_RESOURCE, NOTIFICATIONS_SCOPE,
   WORKER_RELEASES_RESOURCE, WORKER_RELEASES_SCOPES,
+  WORKER_ISSUE_AUTOMATION_RESOURCE, WORKER_ISSUE_AUTOMATION_SCOPES,
 } from "./resources.js";
 
 /**
@@ -35,7 +36,8 @@ export const BILLING_SCOPES = [
  * write scopes.
  */
 export function persistentScopesForResources(resourceUrlPatterns?: string[]): string[] {
-  const optIn = [NOTIFICATIONS_RESOURCE.urlPattern, WORKER_RELEASES_RESOURCE.urlPattern];
+  const optIn = [NOTIFICATIONS_RESOURCE.urlPattern, WORKER_RELEASES_RESOURCE.urlPattern,
+    WORKER_ISSUE_AUTOMATION_RESOURCE.urlPattern];
   return [...new Set([
     ...BILLING_SCOPES,
     ...observabilityScopesForResources(resourceUrlPatterns?.filter(
@@ -44,6 +46,8 @@ export function persistentScopesForResources(resourceUrlPatterns?: string[]): st
       ? WORKER_RELEASES_SCOPES : []),
     ...(resourceUrlPatterns?.includes(NOTIFICATIONS_RESOURCE.urlPattern)
       ? [NOTIFICATIONS_SCOPE] : []),
+    ...(resourceUrlPatterns?.includes(WORKER_ISSUE_AUTOMATION_RESOURCE.urlPattern)
+      ? WORKER_ISSUE_AUTOMATION_SCOPES : []),
   ])];
 }
 

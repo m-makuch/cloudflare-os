@@ -20,6 +20,7 @@ import { fetchIdentity } from "./cloudflare-api";
 import {
   CLOUDFLARE_RESOURCES, NOTIFICATIONS_RESOURCE, NOTIFICATIONS_SCOPE,
   parseNotificationsResourceUrl, assertCloudflareAccountId, grantedCloudflareResourcePatterns,
+  parseWorkerIssueAutomationUrl, WORKER_ISSUE_AUTOMATION_RESOURCE, WORKER_ISSUE_AUTOMATION_SCOPES,
   ACCOUNT_OBSERVABILITY_RESOURCE,
   WORKER_OBSERVABILITY_RESOURCE,
   WORKER_RELEASES_RESOURCE,
@@ -40,15 +41,17 @@ import {
   CloudflareAccountConfiguratorUI,
   CloudflareWorkerConfiguratorUI,
   CloudflareNotificationsConfiguratorUI,
+  CloudflareIssueAutomationConfiguratorUI,
 } from "./cloudflare-configurators.js";
 import ACCOUNT_CONFIGURATOR_HTML from "./generated/cloudflare-account-configurator-ui.txt";
 import WORKER_CONFIGURATOR_HTML from "./generated/cloudflare-worker-configurator-ui.txt";
 import WORKER_RELEASES_CONFIGURATOR_HTML from "./generated/cloudflare-worker-releases-configurator-ui.txt";
 import NOTIFICATIONS_CONFIGURATOR_HTML from "./generated/cloudflare-notifications-configurator-ui.txt";
+import ISSUE_AUTOMATION_CONFIGURATOR_HTML from "./generated/worker-issue-automation-configurator-ui.txt";
 import type { CloudflareObservabilitySession } from "./types.js";
 import { VENDOR_ID } from "./vendor.js";
 import TYPES_CODE from "./types.txt";
-import { obsContext } from "./observability.js";
+import { obsContext, type CloudflareObservabilityFields } from "./observability.js";
 import { readTextCapped, ResponseTooLargeError } from "@gadgets/gatekeeper-kit/response-body";
 import { parseNotificationWebhookPath, notificationReceiverName, configuredNotificationBaseUrl,
   notificationWebhookBaseUrl, MAX_NOTIFICATION_BODY_BYTES } from "./notifications-webhook.js";
@@ -185,18 +188,28 @@ export default {
       if (req.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
       const apiKey = req.headers.get("cf-webhook-auth");
       if (!apiKey || !/^[a-f\d]{64}$/i.test(apiKey)) return new Response(null, { status: 401 });
+      let phase: CloudflareObservabilityFields["phase"] = "authenticate";
       try {
         const name = notificationReceiverName(notificationPath.userObjectId, notificationPath.accountId);
         const receiver = ctx.exports.CloudflareNotificationReceiver.getByName(name);
         const authenticated = await receiver.authenticateWebhook(apiKey, url.pathname);
         if (authenticated !== 204) return new Response(null, { status: authenticated });
-        const body = await readTextCapped(new Response(req.body, { headers: req.headers }),
-          MAX_NOTIFICATION_BODY_BYTES);
+        phase = "read-body";
+        const body = await readTextCapped(req, MAX_NOTIFICATION_BODY_BYTES);
+        phase = "deliver";
         const status = await receiver.receiveWebhook(apiKey,
           req.headers.get("content-type") ?? "", body, url.pathname);
+        if (status >= 500) logger.warn("notification receiver could not accept the webhook", {
+          event: "notification.webhook.receive.failed", phase, status,
+        });
         return new Response(null, { status });
       } catch (error) {
-        return new Response(null, { status: error instanceof ResponseTooLargeError ? 413 : 500 });
+        if (error instanceof ResponseTooLargeError) return new Response(null, { status: 413 });
+        // An upstream exception may include the private request path or headers.
+        logger.warn("notification webhook request failed", {
+          event: "notification.webhook.request.failed", phase,
+        });
+        return new Response(null, { status: 500 });
       }
     }
     if (url.pathname.includes("/webhooks/")) return new Response(null, { status: 404 });
@@ -672,6 +685,19 @@ export class GatekeeperUserImpl extends WorkerEntrypoint<Env, GatekeeperUserImpl
     class: DurableObjectClass<Gatekeeper<any>>;
     resource: SupportedResource;
   }> {
+    const issueAutomation = parseWorkerIssueAutomationUrl(url);
+    if (issueAutomation) {
+      const scopes = await this.#account().getGrantedScopes();
+      if (!WORKER_ISSUE_AUTOMATION_SCOPES.every(scope => scopes.includes(scope))) {
+        throw new Error("Reconnect Cloudflare with Worker Issues Automation access first.");
+      }
+      return {
+        class: this.ctx.exports.CloudflareNotificationsGatekeeper({
+          props: { userObjectId: this.ctx.props.userObjectId, ...issueAutomation },
+        }),
+        resource: WORKER_ISSUE_AUTOMATION_RESOURCE,
+      };
+    }
     let notifications: { accountId: string } | undefined;
     try { notifications = parseNotificationsResourceUrl(url); } catch { /* Try telemetry below. */ }
     if (notifications) {
@@ -712,6 +738,12 @@ export class GatekeeperUserImpl extends WorkerEntrypoint<Env, GatekeeperUserImpl
   async startResourceConfigurator(resourceUrlPattern: string): Promise<ResourceConfiguratorFrame> {
     resourceUrlPattern = resourceTypeUrlPattern(await this.getSupportedResources(), resourceUrlPattern);
     const getToken = () => this.#account().getAccessToken();
+    if (resourceUrlPattern === WORKER_ISSUE_AUTOMATION_RESOURCE.urlPattern) {
+      return {
+        iframeHtml: ISSUE_AUTOMATION_CONFIGURATOR_HTML,
+        ui: new RpcStub(new CloudflareIssueAutomationConfiguratorUI(getToken)),
+      };
+    }
     if (resourceUrlPattern === NOTIFICATIONS_RESOURCE.urlPattern) {
       return { iframeHtml: NOTIFICATIONS_CONFIGURATOR_HTML,
         ui: new RpcStub(new CloudflareNotificationsConfiguratorUI(getToken, async accountId => {

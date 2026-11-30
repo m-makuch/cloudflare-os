@@ -375,7 +375,7 @@ A crash or timeout after a callback commits can still cause redelivery. `notific
 identical envelopes, not logical events whose timestamp or evidence was regenerated; use product
 correlation and event-state keys for logical-run idempotency. Delivery order is not guaranteed.
 
-A connection supports 100 hooks. Each callback is preceded by a Cloudflare-specific Workshop
+A connection supports 1,000 hooks. Each callback is preceded by a Cloudflare-specific Workshop
 observation describing the bound account, reported alert type, policy ID, and event state.
 Like Workers Observability reads, these observations are not marked as restricted data: that would
 permanently stop the workspace from taking actions, so an alert could never lead to a pushed fix.
@@ -384,7 +384,10 @@ workspace is bounded elsewhere: a fixer gets only a contributor repository bindi
 branch prefix and merge requests into the default branch, never public repositories unless the user
 allows them), each push and merge request waits for approval unless the user chose otherwise, and
 its instructions require scrubbing personal and secret data before committing.
-Notifications bindings are private to their owner. Disabling a hook
+Notifications bindings are private to their owner. Status reads and hook deliveries report the
+same account-and-connection subresource, for which `verifyObserverAccess()` denies collaborators.
+Legacy observer admission continues to protect disclosures made before this ID was recorded.
+Disabling a hook
 stops future handoffs and removes the managed policy when no other managed-policy hook uses its configuration. The shared
 webhook remains for other policies. Before removing a hook or attempting policy creation/deletion,
 the receiver arms a durable cleanup alarm. Unused policy intents survive failures and restarts;

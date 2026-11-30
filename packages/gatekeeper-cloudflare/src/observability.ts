@@ -19,6 +19,10 @@ export type CloudflareObservabilityFields = {
   alertType: string;
   /** Notification policy of a delivery, or "not provided". */
   policyId: string;
+  /** Receiver step reached before a webhook failed; does not include request data. */
+  phase: "authenticate" | "read-body" | "deliver";
+  /** Fixed, allowlisted field names present on an unrecognized destination probe. */
+  probeFields: string;
 };
 
 /** Ambient observability fields for one Cloudflare gatekeeper operation. */
