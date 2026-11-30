@@ -14217,9 +14217,8 @@ class GadgetClientImpl extends RpcTarget implements GadgetClient {
         name,
         target: edge.target,
         resourceTitle: gatekeeper?.resourceTitle || "(title unavailable)",
-        vendorId: gatekeeper?.creationSpec?.type === "gatekeeper"
-            ? gatekeeper.creationSpec.vendorId
-            : undefined,
+        vendorId: connectionVendorId(gatekeeper),
+        connectionType: gatekeeper?.creationSpec?.type,
         ...(edge.pending ? {chatId: edge.pending.chatId} : {}),
       };
     });

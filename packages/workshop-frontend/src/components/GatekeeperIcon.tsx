@@ -1,5 +1,9 @@
+import { Clock, Robot, Sparkle } from '@phosphor-icons/react'
+import type { GatekeeperCreationSpec } from '@gadgets/workshop-shared/api'
+
 export function GatekeeperIcon({
   vendorId,
+  connectionType,
   fallbackText,
   logoUrl,
   color,
@@ -7,6 +11,7 @@ export function GatekeeperIcon({
   className = 'h-8 w-8 rounded-lg',
 }: {
   vendorId?: string
+  connectionType?: GatekeeperCreationSpec['type']
   /** Text whose first letter is shown when no logo is available (e.g. the resource title). */
   fallbackText?: string
   logoUrl?: string
@@ -22,6 +27,9 @@ export function GatekeeperIcon({
   className?: string
 }) {
   const fallback = fallbackText || vendorId || '?'
+  const Icon = connectionType === 'agentSpawner' ? Robot
+    : connectionType === 'aiModel' ? Sparkle
+    : vendorId === 'scheduler' ? Clock : undefined
 
   if (logoUrl) {
     return (
@@ -39,9 +47,13 @@ export function GatekeeperIcon({
       className={`flex shrink-0 items-center justify-center ${className}`}
       style={{ backgroundColor: 'var(--color-kumo-tint)' }}
     >
-      <span className="font-medium text-kumo-strong" style={{ fontSize: Math.max(11, Math.round(size * 0.7)) }}>
-        {fallback[0].toUpperCase()}
-      </span>
+      {Icon ? (
+        <Icon size={size} className="text-kumo-subtle" aria-hidden="true" />
+      ) : (
+        <span className="font-medium text-kumo-strong" style={{ fontSize: Math.max(11, Math.round(size * 0.7)) }}>
+          {fallback[0].toUpperCase()}
+        </span>
+      )}
     </div>
   )
 }

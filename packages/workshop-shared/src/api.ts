@@ -6040,7 +6040,11 @@ export type GadgetBindingInfo = {
 
   /** Denormalized display info about the target. */
   resourceTitle: string;
+  /** Vendor of a resource or ambient connection; absent for built-in and legacy connections. */
   vendorId?: string;
+
+  /** Connection kind for display, including built-in kinds without vendor branding. */
+  connectionType?: GatekeeperCreationSpec["type"];
 
   /**
    * If present, this binding is still provisional to the given chat (which is necessarily the

@@ -58,7 +58,11 @@ export function BlueprintBindingCard({
   return (
     <div className={containerClass}>
       <div className={headerClass}>
-        <GatekeeperIcon vendorId={vendorId} fallbackText={resourceTitle || bindingName} />
+        <GatekeeperIcon
+          vendorId={vendorId}
+          connectionType={creationSpec.type}
+          fallbackText={resourceTitle || bindingName}
+        />
         <div className="min-w-0 flex-1">
           <label htmlFor={titleId} className="sr-only">Connection name</label>
           <WorkshopInput

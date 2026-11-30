@@ -333,6 +333,7 @@ export default function Connections({ overseer, gadget, chatId, authenticatedApi
                       <div className="flex items-center gap-3">
                         <GatekeeperIcon
                           vendorId={gk.vendorId}
+                          connectionType={gk.connectionType}
                           fallbackText={gk.resourceTitle || gk.name}
                           {...(gk.vendorId ? vendorBranding.get(gk.vendorId) : undefined)}
                         />
