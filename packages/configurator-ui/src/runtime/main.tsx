@@ -75,7 +75,11 @@ const loadAcceptedResourceUrlPatterns = async (): Promise<readonly string[] | un
 
 const start = async () => {
   const spec = loadModule();
-  const context = { ui: host.gatekeeper, acceptedResourceUrlPatterns: await loadAcceptedResourceUrlPatterns() };
+  const [acceptedResourceUrlPatterns, acceptsResourceBatch] = await Promise.all([
+    loadAcceptedResourceUrlPatterns(),
+    spec.resourceUrls ? Promise.resolve(host.acceptsResourceBatch()).catch(() => false) : false,
+  ]);
+  const context = { ui: host.gatekeeper, acceptedResourceUrlPatterns, acceptsResourceBatch };
   const { values, queries } = await prefill(spec, context, () => host.getInitialResource());
   const session = createSession({
     spec,

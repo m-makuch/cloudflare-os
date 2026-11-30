@@ -3,7 +3,7 @@ import { validateRpc } from "capnweb-validate";
 import type {
   ResourceConfiguratorHost, ResourceConfiguratorIframe,
 } from "@gadgets/workshop-shared/gatekeeper";
-import { collectResourceUrl, type ConfiguratorSession } from "./session.ts";
+import { collectResourceUrl, collectResourceUrls, type ConfiguratorSession } from "./session.ts";
 import type { ParentViewport } from "./store.ts";
 
 /** What the Workshop calls on the frame. Usable before the configurator has started. */
@@ -21,6 +21,11 @@ export class ConfiguratorFrame extends RpcTarget implements ResourceConfigurator
   async collectResourceUrl(): Promise<string> {
     if (!this.#session) throw new Error("Configurator has not finished starting.");
     return collectResourceUrl(this.#session);
+  }
+
+  async collectResourceUrls(): Promise<string[]> {
+    if (!this.#session) throw new Error("Configurator has not finished starting.");
+    return collectResourceUrls(this.#session);
   }
 
   updateViewport(iframeTop: number, viewportHeight: number): void {

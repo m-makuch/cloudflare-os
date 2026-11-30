@@ -12,7 +12,7 @@ type Rendered =
   | { ok: false; error: unknown };
 
 const renderModule = (session: ConfiguratorSession, values: ConfiguratorUIValues): Rendered => {
-  const { acceptedResourceUrlPatterns } = session;
+  const { acceptedResourceUrlPatterns, acceptsResourceBatch } = session;
   try {
     const tree = session.spec.render({
       values,
@@ -21,9 +21,10 @@ const renderModule = (session: ConfiguratorSession, values: ConfiguratorUIValues
       ensureResources: session.ensureResources,
       ui: session.ui,
       acceptedResourceUrlPatterns,
+      acceptsResourceBatch,
     }) as ReactNode;
     const ready = session.spec.isReady
-      ? Boolean(session.spec.isReady({ values, acceptedResourceUrlPatterns }))
+      ? Boolean(session.spec.isReady({ values, acceptedResourceUrlPatterns, acceptsResourceBatch }))
       : true;
     return { ok: true, tree, ready };
   } catch (error) {

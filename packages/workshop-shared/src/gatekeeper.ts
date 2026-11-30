@@ -582,6 +582,9 @@ export interface ResourceConfiguratorIframe extends RpcTarget {
    */
   collectResourceUrl(): Promise<string>;
 
+  /** Collect the URLs chosen by a configurator running in batch mode. */
+  collectResourceUrls(): Promise<string[]>;
+
   /**
    * Tell the iframe where it sits in parent viewport. This is used by some configuration UIs
    * to determine height of dropdowns.
@@ -601,6 +604,9 @@ export interface ResourceConfiguratorIframe extends RpcTarget {
 /** RPC interface exposed by Workshop to the selection/configuration iframe. */
 export interface ResourceConfiguratorHost extends RpcTarget {
   gatekeeper: RpcStub<RpcTarget>;
+
+  /** Whether this host explicitly accepts a batch of resource URLs. Older hosts omit this. */
+  acceptsResourceBatch(): Promise<boolean>;
 
   /**
    * The concrete resource URL the configurator should pre-fill to (e.g. supplied by an AI agent's

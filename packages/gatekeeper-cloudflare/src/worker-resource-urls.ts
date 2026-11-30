@@ -1,4 +1,6 @@
 export const DASHBOARD_ORIGIN = "https://dash.cloudflare.com";
+export const WORKER_ISSUE_AUTOMATION_URL_PATTERN =
+  `${DASHBOARD_ORIGIN}/:accountId/workers/services/view/:workerName/production/issues/automation/:trigger/:value`;
 
 /** Validate and normalize a Cloudflare account ID at an external input boundary. */
 export function assertCloudflareAccountId(accountId: string): string {

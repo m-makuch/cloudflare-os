@@ -1,4 +1,4 @@
-import type { ConfiguratorUIHostContext, ConfiguratorUISpec, ConfiguratorUIValues } from "../index.ts";
+import type { ConfiguratorUIHostContext, ConfiguratorUIResourceContext, ConfiguratorUISpec, ConfiguratorUIValues } from "../index.ts";
 import type { ConfiguratorStore } from "./store.ts";
 
 /**
@@ -38,7 +38,7 @@ const refusal = (session: ConfiguratorSession): string | null => {
 
 /** Creates a session whose readiness reports reach the host once per change. */
 export const createSession = <TUI,>(
-  init: Pick<ConfiguratorSession<TUI>, "spec" | "ui" | "store" | "ensureResources" | "acceptedResourceUrlPatterns">,
+  init: Pick<ConfiguratorSession<TUI>, "spec" | "ui" | "store" | "ensureResources" | "acceptedResourceUrlPatterns" | "acceptsResourceBatch">,
   setSelectionReady: (ready: boolean) => void,
 ): ConfiguratorSession<TUI> => {
   let lastPosted: boolean | undefined;
@@ -74,17 +74,37 @@ const sameValues = (a: ConfiguratorUIValues, b: ConfiguratorUIValues): boolean =
  * changed while the module's `resourceUrl` was computing it. A redraw that left every value as it
  * was (a module calling `setValues({})` when state of its own changed) is not a change.
  */
-export const collectResourceUrl = async (session: ConfiguratorSession): Promise<string> => {
+const collect = async <T>(session: ConfiguratorSession, get: (context: ConfiguratorUIResourceContext<unknown>) => T | Promise<T>): Promise<T> => {
   assertCollectable(session);
   const renderedValues = session.store.getState().values;
-  const { spec, ui, acceptedResourceUrlPatterns } = session;
-  const resourceUrl = await spec.resourceUrl({ values: renderedValues, ui, acceptedResourceUrlPatterns });
+  const { ui, acceptedResourceUrlPatterns, acceptsResourceBatch } = session;
+  const result = await get({ values: renderedValues, ui, acceptedResourceUrlPatterns, acceptsResourceBatch });
   assertCollectable(session);
   if (!sameValues(session.store.getState().values, renderedValues)) {
     throw new Error("Configurator changed while its resource URL was being collected. Please try again.");
   }
-  if (typeof resourceUrl !== "string" || resourceUrl.length === 0) {
+  return result;
+};
+
+const isResourceUrl = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+
+/** Collect the selection for an ordinary, single-resource host. */
+export const collectResourceUrl = async (session: ConfiguratorSession): Promise<string> => {
+  if (session.acceptsResourceBatch) throw new Error("Configurator is in batch mode.");
+  const resourceUrl = await collect(session, context => session.spec.resourceUrl(context));
+  if (!isResourceUrl(resourceUrl)) {
     throw new Error("Configurator did not provide a resource URL.");
   }
   return resourceUrl;
+};
+
+/** Collect a batch only if the host and configurator have both opted in. */
+export const collectResourceUrls = async (session: ConfiguratorSession): Promise<string[]> => {
+  const { spec } = session;
+  if (!session.acceptsResourceBatch || !spec.resourceUrls) throw new Error("Configurator is not in batch mode.");
+  const urls = await collect(session, spec.resourceUrls.bind(spec));
+  if (!Array.isArray(urls) || urls.length === 0 || !urls.every(isResourceUrl)) {
+    throw new Error("Configurator did not provide a resource batch.");
+  }
+  return urls;
 };

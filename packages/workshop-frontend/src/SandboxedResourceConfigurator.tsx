@@ -35,6 +35,7 @@ class ResourceConfiguratorHostImpl extends RpcTarget implements ResourceConfigur
     private readonly getInitialResourceImpl: () => { resourceUrl: string; resourceUrlPattern: string } | null,
     private readonly getEnsureResources: () => ((resourceUrlPatterns: string[]) => Promise<boolean>) | undefined,
     private readonly getAcceptedResourceUrlPatternsImpl: () => readonly string[],
+    private readonly batch: boolean,
   ) {
     super()
     // The configurator form is short-lived, so a burst past the per-minute cap is always a bug:
@@ -58,6 +59,10 @@ class ResourceConfiguratorHostImpl extends RpcTarget implements ResourceConfigur
 
   async getAcceptedResourceUrlPatterns(): Promise<string[]> {
     return [...this.getAcceptedResourceUrlPatternsImpl()]
+  }
+
+  async acceptsResourceBatch(): Promise<boolean> {
+    return this.batch
   }
 
   resize(height: number, layoutHeight: number): void {
@@ -90,6 +95,8 @@ export default function SandboxedResourceConfigurator({
   frame,
   topOffset = 0,
   onCollectResourceUrlChange,
+  onCollectResourceUrlsChange,
+  hidden = false,
   onSelectionReadyChange,
   onEnsureResources,
   initialResourceUrl,
@@ -99,6 +106,10 @@ export default function SandboxedResourceConfigurator({
   frame: ResourceConfiguratorFrame,
   topOffset?: number,
   onCollectResourceUrlChange?: (collect: (() => Promise<string>) | null) => void,
+  /** Opt into batch selection and receive the batch collector. */
+  onCollectResourceUrlsChange?: (collect: (() => Promise<string[]>) | null) => void,
+  /** Hide the frame without resetting its selection. */
+  hidden?: boolean,
   onSelectionReadyChange?: (ready: boolean | null) => void,
   /**
    * Serves the configurator's `ensureResources` requests for the account it was started on. Absent,
@@ -266,6 +277,7 @@ export default function SandboxedResourceConfigurator({
       () => initialResourceRef.current,
       () => onEnsureResourcesRef.current,
       () => acceptedResourceUrlPatternsRef.current,
+      Boolean(onCollectResourceUrlsChange),
     ))
     rpcSessionRef.current = iframe
     iframeRpcRef.current?.[Symbol.dispose]?.()
@@ -288,17 +300,17 @@ export default function SandboxedResourceConfigurator({
     }
   }
 
-  const collectResourceUrl = () => {
+  const collect = <T,>(request: (iframe: RpcStub<ResourceConfiguratorIframe>) => PromiseLike<T>) => {
     if (iframeInvalidatedRef.current) return Promise.reject(new Error('Configurator is no longer available.'))
     const iframe = iframeRpcRef.current
     if (!iframe || !iframeConnectedRef.current) return Promise.reject(new Error('Configurator is not ready.'))
 
     let timeout: number | null = null
     return Promise.race([
-      iframe.collectResourceUrl(),
+      request(iframe),
       new Promise<never>((_, reject) => {
         timeout = window.setTimeout(() => {
-          reject(new Error('Configurator did not provide its resource URL. Please try again.'))
+          reject(new Error('Configurator did not provide its resource selection. Please try again.'))
         }, COLLECT_VALUES_TIMEOUT_MS)
       }),
     ]).finally(() => {
@@ -341,15 +353,17 @@ export default function SandboxedResourceConfigurator({
   }, [frame.iframeHtml])
 
   useEffect(() => {
-    onCollectResourceUrlChange?.(collectResourceUrl)
+    onCollectResourceUrlChange?.(() => collect(iframe => iframe.collectResourceUrl()))
+    onCollectResourceUrlsChange?.(() => collect(iframe => iframe.collectResourceUrls()))
     return () => {
       onCollectResourceUrlChange?.(null)
+      onCollectResourceUrlsChange?.(null)
     }
-  }, [onCollectResourceUrlChange])
+  }, [onCollectResourceUrlChange, onCollectResourceUrlsChange])
 
   useLayoutEffect(() => {
     updateFrameRect()
-  }, [layoutHeight, height, topOffset])
+  }, [layoutHeight, height, topOffset, hidden])
 
   useEffect(() => {
     updateFrameRect()
@@ -425,7 +439,7 @@ export default function SandboxedResourceConfigurator({
 
   return (
     <>
-      <div ref={placeholderRef} style={{ height: layoutHeight + topOffset }} />
+      <div ref={placeholderRef} hidden={hidden} style={{ height: layoutHeight + topOffset }} />
       {frameRect && createPortal(<iframe
         ref={iframeRef}
         srcDoc={frame.iframeHtml}
@@ -438,7 +452,7 @@ export default function SandboxedResourceConfigurator({
           top: frameRect.top,
           left: frameRect.left,
           zIndex: 2147483647,
-          display: 'block',
+          display: hidden ? 'none' : 'block',
           width: frameRect.width,
           height,
           clipPath: clipInsets

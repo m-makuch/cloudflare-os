@@ -17,6 +17,8 @@ export type ConfiguratorUIHostContext = {
    * types offers only these.
    */
   acceptedResourceUrlPatterns?: readonly string[];
+  /** The host explicitly accepts a batch of resource URLs. */
+  acceptsResourceBatch?: boolean;
 };
 
 /** Data and helper callbacks passed to a configurator UI render function. */
@@ -89,6 +91,9 @@ export type ConfiguratorUISpec<
 
   /** Return the resource URL chosen by current UI state. */
   resourceUrl(context: ConfiguratorUIResourceContext<TUI, TValues>): Promise<string> | string;
+
+  /** Return the selected resource URLs when the host opts into batch selection. */
+  resourceUrls?(context: ConfiguratorUIResourceContext<TUI, TValues>): Promise<string[]> | string[];
 
   /** Render the configuration UI for the current state. */
   render(context: ConfiguratorUIRenderContext<TUI, TValues>): unknown;
