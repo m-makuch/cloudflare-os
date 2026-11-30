@@ -74,7 +74,8 @@ function fixture({ existing = true, legacy = false, latest = true, active = fals
     enableHook: vi.fn<typeof activate>(activate),
   });
   const api = {
-    listWorkspaces: async () => existing ? [metadata] : [],
+    // The listing may have only the directory record; getMetadata() reports the live gadget ID.
+    listWorkspaces: async () => existing ? [{ id: metadata.id }] : [],
     openWorkspace: vi.fn<() => Promise<typeof workspace>>(async () => workspace),
     newWorkspaceFromBlueprint: vi.fn<() => Promise<typeof workspace>>(async () => workspace),
   };

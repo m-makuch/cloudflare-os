@@ -37,12 +37,15 @@ async function getInboxConnection(
 
 /** Use the bound resource and inbox scope so renaming an inbox does not create a duplicate. */
 async function findInbox(api: RpcStub<AuthenticatedApi>, accountId: string, workerName: string) {
-  const workspaces = (await api.listWorkspaces()).filter(w => !w.owner && w.defaultGadgetId !== undefined);
+  const workspaces = (await api.listWorkspaces()).filter(w => !w.owner);
   let found: string | undefined;
   for (let offset = 0; offset < workspaces.length; offset += 6) {
     const matches = await Promise.all(workspaces.slice(offset, offset + 6).map(async w => {
       using workspace = await api.openWorkspace(w.id);
-      using gadget = await workspace.getGadget(w.defaultGadgetId!);
+      // The user directory can list an owned workspace without its default gadget ID.
+      const metadata = await workspace.getMetadata();
+      if (metadata.owner || metadata.defaultGadgetId === undefined) return false;
+      using gadget = await workspace.getGadget(metadata.defaultGadgetId);
       using gatekeeper = await gadget.getBinding(PRIMARY);
       const connection = gatekeeper && await getInboxConnection(gatekeeper, accountId, workerName);
       if (!connection) return false;
