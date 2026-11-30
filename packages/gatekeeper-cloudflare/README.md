@@ -385,7 +385,10 @@ workspace is bounded elsewhere: a fixer gets only a contributor repository bindi
 branch prefix and merge requests into the default branch, never public repositories unless the user
 allows them), each push and merge request waits for approval unless the user chose otherwise, and
 its instructions require scrubbing personal and secret data before committing.
-Notifications bindings are private to their owner. Disabling a hook
+Notifications bindings are private to their owner. Status reads and hook deliveries report the
+same account-and-connection subresource, for which `verifyObserverAccess()` denies collaborators.
+Legacy observer admission continues to protect disclosures made before this ID was recorded.
+Disabling a hook
 stops future handoffs and removes the managed policy when no other managed-policy hook uses its configuration. The shared
 webhook remains for other policies. Before removing a hook or attempting policy creation/deletion,
 the receiver arms a durable cleanup alarm. Unused policy intents survive failures and restarts;

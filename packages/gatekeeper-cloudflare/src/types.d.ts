@@ -821,14 +821,17 @@ export interface CloudflareNotificationStatus {
 
 /** Notification access scoped to one Cloudflare account. */
 export interface CloudflareNotificationsSession {
+  /** Scope already selected for this binding; null for account-wide Notifications. */
+  getConfiguredWorker(): Promise<{ accountId: string; workerName: string } | null>;
   /**
    * Subscribe a persistent callback created with ctx.restore(). Choose one Cloudflare alert type;
    * managed subscriptions receive only their policy's alerts. External subscriptions
    * (createPolicy: false) receive that type from any policy reaching the destination.
    * Identical managed configurations share a policy; its last managed subscriber disabling removes it. A regular
-   * session-bound RpcStub cannot receive notifications after its session ends.
+   * session-bound RpcStub cannot receive notifications after its session ends. Omit the options
+   * for a Worker issue automation binding: its Worker and trigger are already configured.
    */
-  subscribe(callback: RpcStub<CloudflareNotificationHook>, subscription: CloudflareNotificationSubscription): Promise<void>;
+  subscribe(callback: RpcStub<CloudflareNotificationHook>, subscription?: CloudflareNotificationSubscription): Promise<void>;
   /** Inspect setup and delivery health without exposing credentials or event content. */
   getStatus(): Promise<CloudflareNotificationStatus>;
 }

@@ -1,9 +1,12 @@
 import type { SupportedResource } from "@gadgets/workshop-shared/gatekeeper";
 import { formatSubresourceId, parseSubresourceId } from "@gadgets/gatekeeper-kit/subresource-ids";
+import { DASHBOARD_ORIGIN, assertCloudflareAccountId, workerDashboardUrl } from "./worker-resource-urls.js";
+export {
+  assertCloudflareAccountId, isWorkerIssueAutomationValue, parseWorkerIssueAutomationUrl,
+  workerIssueAutomationUrl, workerObservabilityUrl, type WorkerIssueAutomation,
+} from "./worker-resource-urls.js";
 
 const OBSERVABILITY_SCOPE = "workers-observability.read";
-const DASHBOARD_ORIGIN = "https://dash.cloudflare.com";
-const ACCOUNT_ID_PATTERN = /^[a-f\d]{32}$/i;
 // How assertCloudflareAccountId spells an account ID, the only spelling a subresource ID may use.
 const CANONICAL_ACCOUNT_ID_PATTERN = /^[a-f\d]{32}$/;
 const ACCOUNT_FRAGMENT = "account";
@@ -60,12 +63,6 @@ export const WORKER_RELEASES_SCOPES = [
 
 const RESOURCE_PATTERNS = new Set(OBSERVABILITY_RESOURCES.map(resource => resource.urlPattern));
 
-/** Validate and normalize a Cloudflare account ID at an external input boundary. */
-export function assertCloudflareAccountId(accountId: string): string {
-  if (!ACCOUNT_ID_PATTERN.test(accountId)) throw new Error("Invalid Cloudflare account ID.");
-  return accountId.toLowerCase();
-}
-
 export function accountObservabilityUrl(accountId: string): string {
   return `${DASHBOARD_ORIGIN}/${assertCloudflareAccountId(accountId)}/workers-and-pages/observability`;
 }
@@ -93,18 +90,9 @@ export function parseObservabilitySubresourceId(id: string): string {
   throw new Error("Not a Cloudflare Workers Observability subresource.");
 }
 
-export function workerObservabilityUrl(accountId: string, workerName: string): string {
-  return workerDashboardUrl(accountId, workerName, "observability");
-}
-
 /** The dashboard URL a Worker releases binding is granted by. */
 export function workerReleasesUrl(accountId: string, workerName: string): string {
   return workerDashboardUrl(accountId, workerName, "deployments");
-}
-
-function workerDashboardUrl(accountId: string, workerName: string, page: string): string {
-  return `${DASHBOARD_ORIGIN}/${assertCloudflareAccountId(accountId)}/workers/services/view/` +
-    `${encodeURIComponent(workerName)}/production/${page}`;
 }
 
 /**
@@ -186,8 +174,18 @@ export const NOTIFICATIONS_RESOURCE: SupportedResource = {
 };
 
 export const NOTIFICATIONS_SCOPE = "notifications.write";
+export const WORKER_ISSUE_AUTOMATION_RESOURCE: SupportedResource = {
+  id: "worker-issue-automation",
+  urlPattern: `${DASHBOARD_ORIGIN}/:accountId/workers/services/view/:workerName/production/issues/automation/:trigger/:value`,
+  title: "Worker Issues Automation",
+  description: "Receive issue alerts from one Worker when a Workers Issues automation fires.",
+  grantable: true,
+};
+export const WORKER_ISSUE_AUTOMATION_SCOPES = [
+  NOTIFICATIONS_SCOPE, "workers-scripts.read", "workers-observability.read", "workers-observability.write",
+];
 export const CLOUDFLARE_RESOURCES = [
-  ...OBSERVABILITY_RESOURCES, WORKER_RELEASES_RESOURCE, NOTIFICATIONS_RESOURCE,
+  ...OBSERVABILITY_RESOURCES, WORKER_RELEASES_RESOURCE, NOTIFICATIONS_RESOURCE, WORKER_ISSUE_AUTOMATION_RESOURCE,
 ];
 
 export function accountNotificationsUrl(accountId: string): string {
@@ -214,6 +212,8 @@ export function grantedCloudflareResourcePatterns(scopes: string[]): string[] {
     ...(WORKER_RELEASES_SCOPES.every(scope => scopes.includes(scope))
       ? [WORKER_RELEASES_RESOURCE.urlPattern] : []),
     ...(scopes.includes(NOTIFICATIONS_SCOPE) ? [NOTIFICATIONS_RESOURCE.urlPattern] : []),
+    ...(WORKER_ISSUE_AUTOMATION_SCOPES.every(scope => scopes.includes(scope))
+      ? [WORKER_ISSUE_AUTOMATION_RESOURCE.urlPattern] : []),
   ];
 }
 

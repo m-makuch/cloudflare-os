@@ -86,7 +86,7 @@ it("identifies a rejected webhook configuration without exposing its URL, secret
   );
   expect(error.message).toContain("HTTP 422");
   expect(error.message).toContain("Operation: POST webhook destination");
-  expect(error.message).toContain("resolves in DNS");
+  expect(error.message).toContain("check the notification receiver and its logs");
   expect(error.message).not.toContain(url);
   expect(error.message).not.toContain("secret");
 });

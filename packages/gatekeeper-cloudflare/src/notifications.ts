@@ -16,6 +16,7 @@ import type {
 import { privateObservers } from "@gadgets/gatekeeper-kit/observers";
 import { DELIVERED_RETENTION_MS, HookDeliveryQueue } from "@gadgets/gatekeeper-kit/hook-delivery-queue";
 import { SerialTaskQueue } from "@gadgets/gatekeeper-kit/serial-queue";
+import { formatSubresourceId } from "@gadgets/gatekeeper-kit/subresource-ids";
 import { obsContext } from "./observability.js";
 import {
   provisionNotificationInstallation,
@@ -24,6 +25,9 @@ import {
   provisionNotificationPolicy,
   removeNotificationConnection,
   removeNotificationPolicy,
+  provisionIssueAutomation,
+  removeIssueAutomation,
+  searchNotificationWorkers,
   isNotificationAccessDenied,
   type NotificationInstallation,
   type NotificationPolicy,
@@ -39,7 +43,10 @@ import {
   parseNotificationWebhook,
   isWebhookTest,
 } from "./notifications-webhook.js";
-import { accountNotificationsUrl, NOTIFICATIONS_SCOPE } from "./resources.js";
+import {
+  accountNotificationsUrl, NOTIFICATIONS_SCOPE, workerIssueAutomationUrl,
+  WORKER_ISSUE_AUTOMATION_SCOPES, type WorkerIssueAutomation,
+} from "./resources.js";
 import type {
   CloudflareNotification,
   CloudflareNotificationHook,
@@ -71,7 +78,9 @@ type NotificationEnv = Cloudflare.Env & {
   NOTIFICATIONS_WEBHOOK_BASE_URL?: string;
 };
 type HookTarget = RpcTarget & CloudflareNotificationHook;
-type NotificationsProps = { userObjectId: string; accountId: string };
+type NotificationsProps = { userObjectId: string; accountId: string; issueAutomation?: WorkerIssueAutomation };
+const ISSUE_ALERT_TYPE = "workers_observability_real_time_issue";
+type NotificationObservation = ObservationDescription & { subresources: string[] };
 type HookProps = NotificationsProps & {
   hookId: string;
   alertType: string;
@@ -88,11 +97,32 @@ type AddressMigration = {
   webhookId?: string;
 };
 type RetiredDestination = Installation & { webhookUrl: string };
+
+/** ANS may mask the path, even on a GET by ID. A mask can only confirm an address already
+ * associated locally with that exact destination ID; it is never sufficient to adopt an ID. */
+function destinationMatchesAddress(providerUrl: string | null, expected: string, recorded?: string): boolean {
+  return providerUrl === expected ||
+    (recorded === expected && providerUrl === `${new URL(expected).origin}/...`);
+}
+
+function sameDestinationId(left: string, right: string): boolean {
+  return left.replaceAll("-", "").toLowerCase() === right.replaceAll("-", "").toLowerCase();
+}
 type PolicyIntent = Partial<NotificationPolicy> & {
   alertType: string;
   policy?: CloudflareNotificationPolicySettings;
   needsReconcile?: boolean;
+  automation?: { hookId: string; rule: WorkerIssueAutomation };
 };
+
+function isWorkerIssue(notification: CloudflareNotification, workerName: string): boolean {
+  const data = notification.data;
+  if (!data || typeof data !== "object" || !("issue" in data)) return false;
+  const issue = data.issue;
+  if (!issue || typeof issue !== "object" || !("services" in issue) || !Array.isArray(issue.services)) return false;
+  return issue.services.length > 0 && issue.services.every((service: unknown) =>
+    !!service && typeof service === "object" && "name" in service && service.name === workerName);
+}
 
 function disposeHook(hook: StoredHook | undefined): void {
   (hook?.initiator as (Fetcher<HookInitiator<HookTarget>> & Partial<Disposable>) | undefined)?.[
@@ -111,7 +141,20 @@ function auditIdentifier(value: string | undefined): string {
   return /^[A-Za-z0-9_./:-]{1,120}$/.test(value) ? value : "value omitted";
 }
 
-function notificationObservation(notification: CloudflareNotification): ObservationDescription {
+function notificationSubresourceId({ accountId, userObjectId }: NotificationsProps): string {
+  return formatSubresourceId({
+    namespace: "notifications",
+    fragments: [
+      { name: "account", id: accountId },
+      { name: "connection", id: userObjectId },
+    ],
+  });
+}
+
+function notificationObservation(
+  notification: CloudflareNotification,
+  props: NotificationsProps,
+): NotificationObservation {
   const alertType = auditIdentifier(notification.alertType);
   return {
     title: `Cloudflare notification: ${alertType}`,
@@ -120,6 +163,7 @@ function notificationObservation(notification: CloudflareNotification): Observat
       `Alert type: ${alertType}; policy ID: ${auditIdentifier(notification.policyId)}; ` +
       `event state: ${auditIdentifier(notification.event)}. The body includes free-form text and ` +
       "product-specific evidence.",
+    subresources: [notificationSubresourceId(props)],
   };
 }
 
@@ -138,10 +182,21 @@ class CloudflareNotificationsSessionImpl
   [Symbol.dispose](): void {
     this.#queue[Symbol.dispose]();
   }
+  async getConfiguredWorker(): Promise<{ accountId: string; workerName: string } | null> {
+    const { accountId, issueAutomation } = this.#ctx.props;
+    // This is the binding's own configuration, already visible in its resource URL.
+    return issueAutomation ? { accountId, workerName: issueAutomation.workerName } : null;
+  }
   async subscribe(
     callback: RpcStub<HookTarget>,
-    subscription: CloudflareNotificationSubscription,
+    subscription?: CloudflareNotificationSubscription,
   ): Promise<void> {
+    const issueAutomation = this.#ctx.props.issueAutomation;
+    if (issueAutomation) {
+      if (subscription !== undefined) throw new Error("This Worker Issues connection uses the trigger selected in its configurator. Call subscribe(callback).");
+      subscription = { alertType: ISSUE_ALERT_TYPE };
+    }
+    if (!subscription) throw new Error("Choose an alert type for this Cloudflare Notifications connection.");
     const policy = validateNotificationSubscription(subscription);
     const props: HookProps = {
       ...this.#ctx.props,
@@ -156,8 +211,14 @@ class CloudflareNotificationsSessionImpl
       controller,
       callback,
       {
-        title: `Cloudflare ${props.alertType} alerts for ${props.accountId}`,
-        description:
+        title: issueAutomation ? `Worker issue alerts for ${issueAutomation.workerName}` : `Cloudflare ${props.alertType} alerts for ${props.accountId}`,
+        description: issueAutomation
+          ? `Receive issue alerts from ${issueAutomation.workerName} in account ${props.accountId}. ` +
+            (issueAutomation.trigger === "occurrences"
+              ? `Trigger when an issue reaches ${issueAutomation.value} occurrence(s). `
+              : `Trigger when an issue recurs after ${issueAutomation.value} hour(s) of inactivity. `) +
+            "Enabling creates a Workers Issues automation and a dedicated notification policy. Disabling removes them."
+          :
           `Receive ${props.alertType} alerts in account ${props.accountId}. ` +
           (props.createPolicy
             ? `Create or share an enabled managed policy using this connection's webhook. Receive only that policy's alerts; remove it when its last subscriber is disabled.\n\nExact policy settings (JSON):\n\n${JSON.stringify(
@@ -173,10 +234,12 @@ class CloudflareNotificationsSessionImpl
     );
   }
   async getStatus(): Promise<CloudflareNotificationStatus> {
-    await this.#queue.authorizeObservation({
+    const observation: NotificationObservation = {
       title: `Cloudflare notification status for ${this.#ctx.props.accountId}`,
       description: `Read destination and managed policy IDs, subscriber count, and recent delivery times for Cloudflare account ${this.#ctx.props.accountId}.`,
-    });
+      subresources: [notificationSubresourceId(this.#ctx.props)],
+    };
+    await this.#queue.authorizeObservation(observation);
     return receiver(this.#ctx, this.#ctx.props).getStatus();
   }
 }
@@ -187,10 +250,12 @@ export class CloudflareNotificationsGatekeeper
   implements Gatekeeper<CloudflareNotificationsSession>
 {
   async describe(): Promise<ResourceDescription> {
+    const { accountId, issueAutomation } = this.ctx.props;
     return {
-      url: accountNotificationsUrl(this.ctx.props.accountId),
-      title: "Cloudflare Notifications",
-      snippet: "Receive Cloudflare alerts in this workspace through a managed webhook.",
+      url: issueAutomation ? workerIssueAutomationUrl(accountId, issueAutomation) : accountNotificationsUrl(accountId),
+      title: issueAutomation ? `Worker Issues: ${issueAutomation.workerName}` : "Cloudflare Notifications",
+      snippet: issueAutomation ? "Receive issue alerts for this Worker using the configured trigger." :
+        "Receive Cloudflare alerts in this workspace through a managed webhook.",
       suggestedBindingName: "CLOUDFLARE_NOTIFICATIONS",
       tsType: "CloudflareNotificationsSession",
       hookTsType: "CloudflareNotificationHook",
@@ -205,6 +270,21 @@ export class CloudflareNotificationsGatekeeper
   async startSession(queue: RpcStub<ApprovalQueue>): Promise<CloudflareNotificationsSession> {
     return new CloudflareNotificationsSessionImpl(this.ctx, queue.dup());
   }
+  async verifyObserverAccess(
+    observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
+    subresources: string[],
+  ): Promise<{ allowedObserverIds: string[] }> {
+    const ownId = notificationSubresourceId(this.ctx.props);
+    if (subresources.some(id => id !== ownId)) {
+      throw new Error("This subresource does not belong to this Cloudflare Notifications binding.");
+    }
+    return { allowedObserverIds: subresources.length === 0 ? observers.map(({ id }) => id) : [] };
+  }
+  /** Conservatively report the private resource for older bindings without recorded read history. */
+  async getHistoricalSubresources(): Promise<string[]> {
+    return [notificationSubresourceId(this.ctx.props)];
+  }
+  /** Retain the legacy admission check until Workshop imports historical requirements. */
   async addObserver(id: string, user: Fetcher<GatekeeperUserVerifier>): Promise<void> {
     await observers.addObserver(id, user);
   }
@@ -378,6 +458,15 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
     return token;
   }
 
+  async #issueAutomationToken(owner: NotificationsProps): Promise<string> {
+    const token = await this.#token(owner);
+    const grants = await this.#account(owner.userObjectId).getGrantedScopes();
+    if (!WORKER_ISSUE_AUTOMATION_SCOPES.every(scope => grants.includes(scope))) {
+      throw new Error("Reconnect Cloudflare with Worker Issues Automation access first.");
+    }
+    return token;
+  }
+
   async #provision(props: NotificationsProps): Promise<void> {
     const token = await this.#token(props);
     const base = notificationWebhookBaseUrl(configuredNotificationBaseUrl(this.env));
@@ -421,7 +510,8 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
       installation.webhookId,
     );
     let migration = this.ctx.storage.kv.get<AddressMigration>("addressMigration");
-    if (providerUrl === webhookUrl && !migration) {
+    const recordedUrl = this.ctx.storage.kv.get<string>("webhookUrl");
+    if (destinationMatchesAddress(providerUrl, webhookUrl, recordedUrl) && !migration) {
       // Repair an older installation's missing local URL without rotating a working secret.
       this.ctx.storage.kv.put("webhookUrl", webhookUrl);
       this.ctx.storage.kv.put("setupComplete", true);
@@ -441,32 +531,22 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
       this.ctx.storage.kv.put("addressMigration", migration);
     }
     if (providerUrl === null) this.ctx.storage.kv.delete("setupComplete");
-    if (
-      !migration.apiKey &&
-      (await getNotificationDestinationUrl(token, props.accountId, migration.webhookId!)) === null
-    ) {
-      const apiKey = generateWebhookApiKey();
-      migration = {
-        webhookUrl: migration.webhookUrl,
-        apiKey,
-        authHash: await hashWebhookApiKey(apiKey),
-      };
+    let replacementUrl = migration.webhookId
+      ? await getNotificationDestinationUrl(token, props.accountId, migration.webhookId)
+      : null;
+    if (replacementUrl === null) {
+      const apiKey = migration.apiKey ?? generateWebhookApiKey();
+      migration = { webhookUrl: migration.webhookUrl, apiKey, authHash: await hashWebhookApiKey(apiKey) };
       this.ctx.storage.kv.put("addressMigration", migration);
+      const replacement = await provisionNotificationInstallation(token, props.accountId, migration.webhookUrl, apiKey);
+      migration.webhookId = replacement.webhookId;
+      this.ctx.storage.kv.put("addressMigration", migration);
+      replacementUrl = await getNotificationDestinationUrl(token, props.accountId, replacement.webhookId);
     }
-    const replacement = migration.apiKey
-      ? await provisionNotificationInstallation(
-          token,
-          props.accountId,
-          migration.webhookUrl,
-          migration.apiKey,
-        )
-      : { webhookId: migration.webhookId! };
-    migration.webhookId = replacement.webhookId;
-    this.ctx.storage.kv.put("addressMigration", migration);
+    const replacement = { webhookId: migration.webhookId! };
     if (
-      replacement.webhookId === installation.webhookId ||
-      (await getNotificationDestinationUrl(token, props.accountId, replacement.webhookId)) !==
-        migration.webhookUrl
+      sameDestinationId(replacement.webhookId, installation.webhookId) ||
+      !destinationMatchesAddress(replacementUrl, migration.webhookUrl, migration.webhookUrl)
     )
       throw new Error(
         "The replacement notification destination does not match its expected address.",
@@ -480,17 +560,18 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
         props.userObjectId,
         intent.policy,
         { previousWebhookId: installation.webhookId, policyId: intent.policyId },
+        intent.automation?.hookId,
       );
       this.ctx.storage.kv.put<PolicyIntent>(key, {
-        alertType: intent.alertType,
-        policy: intent.policy,
+        ...intent,
         ...policy,
       });
     }
     if (providerUrl !== null)
       this.ctx.storage.kv.put<RetiredDestination>(`retiredDestination:${installation.webhookId}`, {
         ...installation,
-        webhookUrl: providerUrl,
+        webhookUrl: recordedUrl && destinationMatchesAddress(providerUrl, recordedUrl, recordedUrl)
+          ? recordedUrl : providerUrl,
       });
     this.ctx.storage.kv.delete(`retiredDestination:${replacement.webhookId}`);
     Object.assign(installation, replacement, { authHash: migration.authHash });
@@ -535,6 +616,12 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
       disposeHook(existing);
       if (!alreadyEnabled && this.#hookCount() >= MAX_HOOKS)
         throw new Error("This notification connection has reached its subscriber limit.");
+      const automation = props.issueAutomation && { hookId: props.hookId, rule: props.issueAutomation };
+      if (automation) {
+        const token = await this.#issueAutomationToken(props);
+        const { names } = await searchNotificationWorkers(token, props.accountId, automation.rule.workerName, 1);
+        if (!names.includes(automation.rule.workerName)) throw new Error("The selected Worker is no longer accessible.");
+      }
       const needsProvisioning = !this.ctx.storage.kv.get("installation");
       if (needsProvisioning) {
         this.#provisioning = this.#provision(props).finally(() => {
@@ -548,13 +635,14 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
       if (!installation) throw new Error("Notification destination setup is incomplete.");
       if (!needsProvisioning) await this.#reconcileAddress(props, installation);
       await this.#removeRetiredDestinations(props);
-      const policyKey = await notificationPolicyKey(props.alertType, props.policy);
+      const policyKey = automation ? `policy:issue-automation:${props.hookId}` : await notificationPolicyKey(props.alertType, props.policy);
       props = { ...props, policyKey };
       const priorPolicy = this.ctx.storage.kv.get<PolicyIntent>(policyKey);
       if (props.createPolicy !== false && !priorPolicy)
         this.ctx.storage.kv.put<PolicyIntent>(policyKey, {
           alertType: props.alertType,
           policy: props.policy,
+          ...(automation ? { automation } : {}),
         });
       if (props.createPolicy !== false && (!priorPolicy?.policyId || priorPolicy.needsReconcile)) {
         // An interrupted POST may have created a policy without installing its hook.
@@ -566,12 +654,20 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
           props.alertType,
           props.userObjectId,
           props.policy,
+          undefined,
+          automation?.hookId,
         );
         this.ctx.storage.kv.put<PolicyIntent>(policyKey, {
           alertType: props.alertType,
           policy: props.policy,
+          ...(automation ? { automation } : {}),
           ...policy,
         });
+      }
+      if (automation) {
+        const policyId = this.ctx.storage.kv.get<PolicyIntent>(policyKey)?.policyId;
+        if (!policyId) throw new Error("Workers Issues notification policy setup is incomplete.");
+        await provisionIssueAutomation(await this.#issueAutomationToken(props), props.accountId, props.hookId, policyId, automation.rule);
       }
       const replaced = this.ctx.storage.kv.get<StoredHook>(key);
       try {
@@ -628,6 +724,9 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
     if (!installation) throw new Error("Notification destination is missing.");
     this.ctx.storage.kv.put<PolicyIntent>(policyKey, { ...policy, needsReconcile: true });
     await this.#schedulePolicyCleanup();
+    if (policy.automation && policy.policyId) {
+      await removeIssueAutomation(await this.#token(owner), owner.accountId, policy.automation.hookId, policy.policyId, policy.automation.rule);
+    }
     await removeNotificationPolicy(
       await this.#token(owner),
       owner.accountId,
@@ -636,6 +735,7 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
       installation.webhookId,
       policy.policyId ? { policyId: policy.policyId } : undefined,
       policy.policy,
+      policy.automation?.hookId,
     );
     this.ctx.storage.kv.delete(policyKey);
   }
@@ -735,6 +835,9 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
     ];
     for (const [key, policy] of this.#policies()) {
       if (!installation) throw new Error("Notification destination is missing.");
+      if (policy.automation && policy.policyId) {
+        await removeIssueAutomation(token, owner.accountId, policy.automation.hookId, policy.policyId, policy.automation.rule);
+      }
       for (const [index, webhookId] of webhookIds.entries())
         await removeNotificationPolicy(
           token,
@@ -744,6 +847,7 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
           webhookId,
           index === 0 && policy.policyId ? { policyId: policy.policyId } : undefined,
           policy.policy,
+          policy.automation?.hookId,
         );
       this.ctx.storage.kv.delete(key);
     }
@@ -840,11 +944,22 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
     const installation = this.ctx.storage.kv.get<Installation>("installation");
     let notification: CloudflareNotification;
     try {
-      if (isWebhookTest(JSON.parse(body))) {
+      const payload: unknown = JSON.parse(body);
+      if (isWebhookTest(payload)) {
         this.ctx.storage.kv.put("lastTestAt", new Date().toISOString());
         return 204;
       }
-      if (!installation) return 500;
+      if (!installation) {
+        // Diagnostics for provider format drift. Never log the request, unknown keys or values.
+        const fields = payload && typeof payload === "object" && !Array.isArray(payload)
+          ? ["text", "name", "ts", "account_id", "policy_id", "policy_name", "alert_type", "data", "alert_event", "alert_correlation_id"]
+            .filter(key => Object.hasOwn(payload, key))
+          : [];
+        logger.warn("unrecognized notification destination probe", {
+          event: "notification.webhook.probe.unrecognized", probeFields: fields.join(","),
+        });
+        return 500;
+      }
       notification = await parseNotificationWebhook(body, installation.accountId);
     } catch {
       return 400;
@@ -860,6 +975,7 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
     const hooks = available.filter(({ props }) => {
       if (notification.alertType !== undefined && notification.alertType !== props.alertType)
         return false;
+      if (props.issueAutomation && !isWorkerIssue(notification, props.issueAutomation.workerName)) return false;
       if (
         (props.createPolicy === false && !notification.alertType) ||
         (props.createPolicy !== false && !notification.policyId)
@@ -979,7 +1095,7 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
     try {
       // The persistent initiator checks current workspace authority on every handoff.
       using hook = await stored.initiator.startHook();
-      await hook.approvalQueue.authorizeObservation(notificationObservation(notification));
+      await hook.approvalQueue.authorizeObservation(notificationObservation(notification, stored.props));
       if (this.ctx.storage.kv.get("suspended") || !this.#hasHook(hookId)) return;
       await hook.callback.onNotification(notification);
     } catch {

@@ -11,12 +11,15 @@ import { describe, expect, it } from "vitest";
 import accountConfigurator from "../src/configurator/cloudflare-account-configurator-ui.js";
 import workerConfigurator from "../src/configurator/cloudflare-worker-configurator-ui.js";
 import releasesConfigurator from "../src/configurator/cloudflare-worker-releases-configurator-ui.js";
+import automationConfigurator from "../src/configurator/worker-issue-automation-configurator-ui.js";
 import {
   accountObservabilityUrl,
   parseObservabilityResourceUrl,
   parseWorkerReleasesResourceUrl,
+  parseWorkerIssueAutomationUrl,
   workerObservabilityUrl,
   workerReleasesUrl,
+  WORKER_ISSUE_AUTOMATION_RESOURCE,
 } from "../src/resources.js";
 
 const ACCOUNT_ID = "0123456789abcdef0123456789abcdef";
@@ -27,6 +30,24 @@ const noUi = new Proxy({}, {
 }) as never;
 
 describe("configurator resource URLs", () => {
+  it.each([["occurrences", 3], ["recurrence", 8760]] as const)("round-trips a %s automation", (trigger, value) => {
+    const values = { accountId: ACCOUNT_ID, workerName: "api-worker", trigger, value: String(value) };
+    const url = automationConfigurator.resourceUrl!({ values, ui: noUi }) as string;
+    expect(automationConfigurator.isReady!({ values })).toBe(true);
+    expect(parseWorkerIssueAutomationUrl(url)).toEqual({
+      accountId: ACCOUNT_ID, issueAutomation: { workerName: values.workerName, trigger, value },
+    });
+    expect(automationConfigurator.initialValuesFromResourceUrl!({
+      resourceUrl: url, resourceUrlPattern: WORKER_ISSUE_AUTOMATION_RESOURCE.urlPattern, ui: noUi,
+    })).toEqual(values);
+  });
+
+  it("rejects an inactivity period longer than 365 days in both the form and the server", () => {
+    const values = { accountId: ACCOUNT_ID, workerName: "api-worker", trigger: "recurrence", value: "8761" };
+    expect(automationConfigurator.isReady!({ values })).toBe(false);
+    const url = automationConfigurator.resourceUrl!({ values, ui: noUi }) as string;
+    expect(() => parseWorkerIssueAutomationUrl(url)).toThrow();
+  });
   it("builds the same account URL the server-side builder does", () => {
     const url = accountConfigurator.resourceUrl!({ values: { accountId: ACCOUNT_ID }, ui: noUi });
 

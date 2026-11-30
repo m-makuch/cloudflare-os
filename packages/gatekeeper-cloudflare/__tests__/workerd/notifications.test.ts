@@ -11,6 +11,7 @@ import type { CloudflareNotificationReceiver } from "../../src/notifications.js"
 import { hashWebhookApiKey, notificationReceiverName, parseNotificationWebhook } from "../../src/notifications-webhook.js";
 import type { CloudflareNotificationPolicySettings } from "../../src/types.js";
 import type { NotificationTestHooks } from "../worker.js";
+import { WORKER_ISSUE_AUTOMATION_SCOPES, type WorkerIssueAutomation } from "../../src/resources.js";
 const accountId = "a".repeat(32);
 const userObjectId = env.USER_ACCOUNT.idFromName("notification-test-account").toString();
 const secret = "c".repeat(64);
@@ -56,12 +57,12 @@ function mockProvider(
   vi.stubGlobal("fetch", fetch);
   return fetch;
 }
-async function setCredentials() {
+async function setCredentials(scopes = ["notifications.write"]) {
   const account = env.USER_ACCOUNT.get(env.USER_ACCOUNT.idFromString(userObjectId));
   await runInDurableObject(account, (_instance, state) => {
     state.storage.kv.put("refreshToken", "test-refresh");
     state.storage.kv.put("accessToken", { token: "test-access", expires: Date.now() + 86400_000 });
-    state.storage.kv.put("grantedScopes", ["notifications.write"]);
+    state.storage.kv.put("grantedScopes", scopes);
   });
 }
 async function setup(
@@ -71,8 +72,9 @@ async function setup(
   seedPolicy = true,
   createPolicy = true,
   policy?: CloudflareNotificationPolicySettings,
+  issueAutomation?: WorkerIssueAutomation,
 ) {
-  await setCredentials();
+  await setCredentials(issueAutomation ? WORKER_ISSUE_AUTOMATION_SCOPES : undefined);
   const stub = env.NOTIFICATION_RECEIVER.getByName(name);
   const authHash = await hashWebhookApiKey(secret);
   await runInDurableObject(stub, async (instance, state) => {
@@ -95,7 +97,7 @@ async function setup(
     };
     // The narrow test initiator implements exactly the two methods the production receiver uses.
     await instance.enable(
-      { accountId, userObjectId, hookId, alertType, createPolicy, policy },
+      { accountId, userObjectId, hookId, alertType, createPolicy, policy, issueAutomation },
       exports.NotificationTestHooks({ props: { hookId } }) as unknown as Parameters<
         typeof instance.enable
       >[1],
@@ -119,15 +121,15 @@ async function retryPending(stub: Awaited<ReturnType<typeof setup>>) {
     }
   });
 }
-async function enableAdditionalHook(name: string) {
+async function enableAdditionalHook(name: string, hookId = "hook-2") {
   const stub = env.NOTIFICATION_RECEIVER.getByName(name);
   await runInDurableObject(stub, async (instance, state) => {
     const exports = state.exports as unknown as {
       NotificationTestHooks(options: object): Fetcher<NotificationTestHooks>;
     };
     await instance.enable(
-      { accountId, userObjectId, hookId: "hook-2", alertType: "test_alert", createPolicy: false },
-      exports.NotificationTestHooks({ props: { hookId: "hook-2" } }) as unknown as Parameters<
+      { accountId, userObjectId, hookId, alertType: "test_alert", createPolicy: false },
+      exports.NotificationTestHooks({ props: { hookId } }) as unknown as Parameters<
         typeof instance.enable
       >[1],
     );
@@ -185,6 +187,7 @@ it("tests the destination, receives matching alerts once, and ignores other aler
   expect(await env.NOTIFICATION_TEST_HOOKS.readObservations()).toEqual([
     expect.objectContaining({
       title: "Cloudflare notification: test_alert",
+      subresources: [`notifications/account/${accountId}/connection/${userObjectId}`],
       description: expect.stringContaining(
         `policy ID: ${"b".repeat(32)}; event state: ALERT_STATE_EVENT_START`,
       ),
@@ -198,6 +201,83 @@ it("tests the destination, receives matching alerts once, and ignores other aler
 
   await sendAlert(stub);
   expect(await receivedAlerts()).toEqual(alerts);
+});
+
+it("reports private status and denies observers of this account and connection", async () => {
+  const test = env.TEST_HOOKS.getByName("notification-private-observation");
+  const props = { accountId, userObjectId };
+  await test.readNotificationStatus(props);
+  const [status] = await env.NOTIFICATION_TEST_HOOKS.readObservations();
+  expect(status?.subresources).toEqual([`notifications/account/${accountId}/connection/${userObjectId}`]);
+  expect(await test.verifyNotificationObserverAccess(props, status!.subresources!)).toEqual({
+    allowedObserverIds: [],
+  });
+  const otherId = env.USER_ACCOUNT.idFromName("other-notification-connection").toString();
+  for (const id of [
+    `notifications/account/${"f".repeat(32)}/connection/${userObjectId}`,
+    `notifications/account/${accountId}/connection/${otherId}`,
+  ]) {
+    expect(await test.verifyNotificationObserverAccess(props, [id])).toContain(
+      "does not belong to this Cloudflare Notifications binding",
+    );
+  }
+});
+
+it("provisions a Worker Issues rule and delivers only its policy's single-Worker alerts", async () => {
+  const hookId = "e".repeat(32);
+  const policyId = "b".repeat(32);
+  const ruleId = "f".repeat(32);
+  const alertType = "workers_observability_real_time_issue";
+  const workerName = "example-worker";
+  let providerPolicy: Record<string, unknown> | undefined;
+  let providerRule: Record<string, unknown> | undefined;
+  const writes: string[] = [];
+  const result = (value: unknown) => Response.json({ success: true, result: value });
+  mockProvider(async (url, init) => {
+    const path = new URL(url).pathname;
+    const body = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
+    if (path.endsWith("/scripts-search")) return result([{ script_name: workerName }]);
+    if (path.endsWith("/policies")) {
+      if (init.method === "GET") return result(providerPolicy ? [providerPolicy] : []);
+      writes.push("create policy");
+      providerPolicy = { ...body, id: policyId };
+      return result(providerPolicy);
+    }
+    if (path.endsWith("/issues/automations")) {
+      if (init.method === "GET") return result({ automations: providerRule ? [providerRule] : [] });
+      expect(body).toMatchObject({ policyId, service: workerName, enabled: true, afterInactivitySeconds: 7200 });
+      expect(body).not.toHaveProperty("afterOccurrences");
+      writes.push("create rule");
+      providerRule = { ...body, id: ruleId, ansPolicyId: policyId, scope: "service", serviceType: "workers",
+        triggerType: "recurrence_after_inactivity", inactivitySeconds: 7200 };
+      return result({ automation: providerRule });
+    }
+    if (path.endsWith(`/automations/${ruleId}`) && init.method === "DELETE") {
+      writes.push("delete rule");
+      providerRule = undefined;
+      return result(null);
+    }
+    if (path.endsWith(`/policies/${policyId}`) && init.method === "DELETE") {
+      writes.push("delete policy");
+      providerPolicy = undefined;
+      return result(null);
+    }
+    throw new Error(`Unexpected request: ${init.method} ${path}`);
+  });
+  const stub = await setup("worker-issue-automation", alertType, hookId, false, true, undefined,
+    { workerName, trigger: "recurrence", value: 2 });
+  const message = (id: string, ...workers: string[]) => JSON.stringify({
+    account_id: accountId, alert_type: alertType, policy_id: id,
+    data: { issue: { services: workers.map(name => ({ name })) } },
+  });
+  await sendAlert(stub, message(policyId, "other-worker"));
+  await sendAlert(stub, message(policyId, workerName, "other-worker"));
+  await sendAlert(stub, message("c".repeat(32), workerName));
+  expect(await receivedAlerts()).toEqual([]);
+  expect(await sendAlert(stub, message(policyId, workerName))).toBe(204);
+  expect(await receivedAlerts()).toHaveLength(1);
+  await stub.disable(hookId, alertType);
+  expect(writes).toEqual(["create policy", "create rule", "delete rule", "delete policy"]);
 });
 
 it("retries policy-only alerts because routing requires an alert type", async () => {
@@ -671,8 +751,10 @@ it.each([false, true])(
   "retries initial provisioning with the original secret after restart (created before failure: %s)",
   async (createdBeforeFailure) => {
     await setCredentials();
-    const name = `initial-provisioning-${createdBeforeFailure}`;
+    const name = notificationReceiverName(userObjectId, accountId);
     let stub = env.NOTIFICATION_RECEIVER.getByName(name);
+    // The HTTP path requires this canonical receiver name, also used in other tests.
+    await runInDurableObject(stub, (_instance, state) => state.storage.deleteAll());
     let created: { id: string; url: string; secret: string } | undefined;
     const attemptedSecrets: string[] = [];
     const fetch = vi.fn(async (_url: string, init: RequestInit) => {
@@ -681,15 +763,20 @@ it.each([false, true])(
       if (init.method !== "POST") throw new Error("Unexpected provider request");
       const body = JSON.parse(init.body as string);
       attemptedSecrets.push(body.secret);
-      expect(
-        await env.NOTIFICATION_RECEIVER.getByName(name).receiveWebhook(
-          body.secret,
-          "application/json",
-          JSON.stringify({
-            text: "Hello World! This is a test message sent from https://cloudflare.com. If you can see this, your webhook is configured properly.",
-          }),
-        ),
-      ).toBe(204);
+      const send = (bodyText: string) => SELF.fetch(`http://localhost${new URL(body.url).pathname}`, {
+        method: "POST",
+        headers: { "cf-webhook-auth": body.secret, "content-type": "application/json" },
+        body: bodyText,
+      });
+      const probe = {
+        name: "Cloudflare OS",
+        ts: 1795801069,
+        policy_name: "",
+        text: "Hello World! This is a test message sent from https://cloudflare.com. If you can see this, your webhook is configured properly.",
+      };
+      expect((await send(JSON.stringify(probe))).status).toBe(204);
+      expect((await send(JSON.stringify({ ...probe, alert_type: "test_alert", data: { signal: "degraded" } }))).status).toBe(500);
+      expect(await receivedAlerts()).toEqual([]);
       if (attemptedSecrets.length === 1 && !createdBeforeFailure)
         throw new Error("Creation request failed");
       created = { ...body, id: "d".repeat(32) };
@@ -795,6 +882,40 @@ it.each([false, true])(
     expect(fetch.mock.calls.every(([url]) => !url.includes("/policies"))).toBe(true);
   },
 );
+
+it("reuses known destination IDs when Cloudflare masks webhook paths", async () => {
+  const name = "masked-destination";
+  const stub = await setup(name, "test_alert", "hook-1", false, false);
+  const oldId = "d".repeat(32);
+  const replacementId = "e".repeat(32);
+  const webhookUrl = `https://hooks.example/notifications/webhooks/${userObjectId}/${accountId}`;
+  const masked = { url: "https://hooks.example/..." };
+  const provider = vi.fn(async (url: string, init: RequestInit) => {
+    if (init.method === "GET" && url.endsWith(`/webhooks/${oldId}`)) {
+      return Response.json({ success: true, result: { id: oldId, ...masked } });
+    }
+    if (init.method === "GET" && url.endsWith(`/webhooks/${replacementId}`)) {
+      return Response.json({ success: true, result: { id: replacementId, ...masked } });
+    }
+    // An external policy keeps the retired destination alive.
+    if (init.method === "GET" && url.endsWith("/policies")) {
+      return Response.json({ success: true, result: [{ mechanisms: { webhooks: [{ id: oldId }] } }] });
+    }
+    throw new Error("Unexpected provider request");
+  });
+  vi.stubGlobal("fetch", provider);
+  await enableAdditionalHook(name);
+  expect(provider).toHaveBeenCalledTimes(1);
+  expect(await stub.getStatus()).toMatchObject({ webhookId: oldId, subscribers: 2 });
+
+  // A previous deployment created a replacement and retained its ID before rejecting the mask.
+  await runInDurableObject(stub, async (_instance, state) => state.storage.kv.put("addressMigration", {
+    webhookUrl, webhookId: replacementId, apiKey: secret, authHash: await hashWebhookApiKey(secret),
+  }));
+  await enableAdditionalHook(name, "hook-3");
+  expect(await stub.getStatus()).toMatchObject({ webhookId: replacementId, subscribers: 3 });
+  expect(provider.mock.calls.every(([, init]) => init.method === "GET")).toBe(true);
+});
 
 it.each([403, 503])(
   "does not replace a destination or enable a hook when its live lookup fails with HTTP %s",
