@@ -491,11 +491,14 @@ function renderEntries(runs: InvestigationSummary[]): void {
   });
 }
 
+let managesAutomation: boolean | undefined;
+
 async function render(): Promise<void> {
   if (loading || disposed || document.hidden) return;
   loading = true;
   refresh.disabled = true;
   try {
+    managesAutomation ??= await gadget.initializeFromConnection();
     // Pending requests are read from the git host at most once a minute per run, server-side.
     await gadget.reconcileChanges().catch(() => undefined);
     const [runs, setup] = await Promise.all([gadget.listInvestigations(), gadget.getSetupStatus()]);
@@ -552,7 +555,9 @@ async function render(): Promise<void> {
     setText(emptyTitle, "Waiting for an issue notification");
     setText(
       emptyDescription,
-      "Save your automation in the Cloudflare dashboard with this inbox as its notification destination. New issue notifications will appear here.",
+      managesAutomation
+        ? "Review and enable the notification hook in Connections. New issue notifications will appear here."
+        : "Save your automation in the Cloudflare dashboard with this inbox as its notification destination. New issue notifications will appear here.",
     );
     error.hidden = true;
     const now = new Date();
@@ -581,6 +586,7 @@ async function render(): Promise<void> {
 }
 
 refresh.addEventListener("click", () => {
+  destinationRead = false;
   void render();
 });
 const timer = setInterval(() => {

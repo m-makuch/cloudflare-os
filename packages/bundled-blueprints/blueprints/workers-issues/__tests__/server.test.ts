@@ -119,6 +119,9 @@ const setup = (
     modelId: "configured-model", modelName: "Configured model", maxDurationMs: null,
   });
   const subscribe = vi.fn().mockResolvedValue(undefined);
+  const getConfiguredWorker = vi.fn().mockResolvedValue(null);
+  const extraSubscribe = vi.fn().mockResolvedValue(undefined);
+  const extraScope = vi.fn().mockResolvedValue(scope);
   let gadget: InstanceType<typeof Gadget>;
   const background: Promise<unknown>[] = [];
   /** Waits for the work the gadget handed to ctx.waitUntil(), including work that work started. */
@@ -149,7 +152,8 @@ const setup = (
   };
   const env = {
     ...(options.investigator === false ? {} : { INVESTIGATOR: { spawnCallable, getConfiguration } }),
-    CLOUDFLARE_NOTIFICATIONS: { subscribe, getStatus: vi.fn() },
+    CLOUDFLARE_NOTIFICATIONS: { subscribe, getConfiguredWorker, getStatus: vi.fn() },
+    WORKER_ISSUE_RECURRENCE_24: { subscribe: extraSubscribe, getConfiguredWorker: extraScope },
     ...(options.repository ? { REPOSITORY: options.repository.binding } : {}),
     ...(options.releases ? { WORKER_RELEASES: options.releases.binding } : {}),
     ...(options.scheduler ? { SCHEDULER: options.scheduler } : {}),
@@ -158,7 +162,7 @@ const setup = (
     gadget = new Gadget(context as unknown as DurableObjectState, env);
     return gadget;
   };
-  return { gadget: restart(), restart, settle, spawnCallable, getConfiguration, investigate, fix, subscribe, storage, context, database };
+  return { gadget: restart(), restart, settle, spawnCallable, getConfiguration, investigate, fix, subscribe, getConfiguredWorker, extraSubscribe, extraScope, storage, context, database };
 };
 
 type Task = {
@@ -188,6 +192,36 @@ const fixing = async (
 const RUN = `${scope.accountId}:run-1`;
 
 describe("Worker issue investigation inbox", () => {
+  it.each(["managed", "Dashboard"])("adds a trigger to an initialized %s inbox only for its own Worker", async primary => {
+    const fixture = setup();
+    if (primary === "managed") fixture.getConfiguredWorker.mockResolvedValue(scope);
+    await fixture.gadget.initialize(scope);
+    const inbox = fixture.restart();
+    for (const mismatch of [{ accountId: "b".repeat(32) }, { workerName: "other-worker" }]) {
+      fixture.extraScope.mockResolvedValue({ ...scope, ...mismatch });
+      await expect(inbox.registerAutomationHook("WORKER_ISSUE_RECURRENCE_24")).rejects.toThrow("does not belong");
+    }
+    expect(fixture.extraSubscribe).not.toHaveBeenCalled();
+    fixture.extraScope.mockResolvedValue(scope);
+    await inbox.registerAutomationHook("WORKER_ISSUE_RECURRENCE_24");
+    expect(fixture.extraSubscribe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ onNotification: expect.any(Function) }));
+    expect(fixture.subscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses the bound Worker and registers one configured hook across inbox opens", async () => {
+    const fixture = setup();
+    fixture.getConfiguredWorker.mockResolvedValue(scope);
+    await expect(fixture.gadget.initialize({ ...scope, workerName: "other-worker" }))
+      .rejects.toThrow("configured for a different Worker");
+    expect(fixture.subscribe).not.toHaveBeenCalled();
+    expect(await Promise.all([
+      fixture.gadget.initializeFromConnection(), fixture.gadget.initializeFromConnection(),
+    ])).toEqual([true, true]);
+    expect(await fixture.restart().initializeFromConnection()).toBe(true);
+    expect(fixture.subscribe).toHaveBeenCalledExactlyOnceWith(expect.anything());
+    expect(await fixture.gadget.getSetupStatus()).toMatchObject(scope);
+  });
+
   it("registers one external-policy hook, including concurrent initialization and restart", async () => {
     const fixture = setup();
     await Promise.all([fixture.gadget.initialize(scope), fixture.gadget.initialize(scope)]);
