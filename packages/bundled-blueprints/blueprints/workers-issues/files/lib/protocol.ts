@@ -93,6 +93,8 @@ export type InvestigationSummary = Omit<Investigation, "report"> & { has_report:
 export interface InboxSetupStatus extends Partial<WorkerScope> {
   /** Whether every new notification starts a run on its own. */
   investigationsEnabled: boolean;
+  /** This inbox version can register additional managed automations. */
+  canAddManagedAutomation?: true;
   /**
    * Whether a Worker-scoped investigator is bound, so a stored notification can be investigated
    * on request. Binding one is the OS setup page's: it needs the user's consent and a model.
@@ -118,6 +120,10 @@ export interface InboxSetupStatus extends Partial<WorkerScope> {
 /** The inbox RPC contract shared by its browser, server, and OS setup frontend. */
 export interface WorkerIssueInbox {
   initialize(scope: WorkerScope): Promise<void>;
+  /** Register the persistent hook for the configured Worker; returns false for a legacy inbox. */
+  initializeFromConnection(): Promise<boolean>;
+  /** Register a missing hook for a managed automation binding on this same Worker. */
+  registerAutomationHook(bindingName: string): Promise<void>;
   getNotificationStatus(): Promise<{
     installed: boolean;
     suspended: boolean;

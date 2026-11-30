@@ -22,6 +22,7 @@ const entry = (overrides: Partial<InvestigationSummary> = {}): InvestigationSumm
 });
 
 const listInvestigations = vi.fn<WorkerIssueInbox["listInvestigations"]>();
+const initializeFromConnection = vi.fn<WorkerIssueInbox["initializeFromConnection"]>();
 const getSetupStatus = vi.fn<WorkerIssueInbox["getSetupStatus"]>();
 const getInvestigationReport = vi.fn<WorkerIssueInbox["getInvestigationReport"]>();
 const retryInvestigation = vi.fn<WorkerIssueInbox["retryInvestigation"]>();
@@ -38,6 +39,7 @@ beforeEach(() => {
   document.head.replaceChildren();
   document.body.replaceChildren();
   listInvestigations.mockReset().mockResolvedValue([entry()]);
+  initializeFromConnection.mockReset().mockResolvedValue(false);
   getInvestigationReport.mockReset().mockResolvedValue("Read this report without interruption.");
   retryInvestigation.mockReset().mockResolvedValue(undefined);
   reconcileChanges.mockReset().mockResolvedValue(undefined);
@@ -59,6 +61,7 @@ beforeEach(() => {
   history.replaceState(null, "", `/workspace/${workspaceId}`);
   vi.stubGlobal("gadget", {
     listInvestigations,
+    initializeFromConnection,
     getSetupStatus,
     getInvestigationReport,
     retryInvestigation,
@@ -101,6 +104,14 @@ const setupRequest = (anchor: HTMLAnchorElement) => {
 const release = (article: HTMLElement) => article.querySelector<HTMLElement>(".release")!;
 
 describe("Worker issue inbox", () => {
+  it("directs a new OS automation to Connections for approval", async () => {
+    initializeFromConnection.mockResolvedValue(true);
+    listInvestigations.mockResolvedValue([]);
+    getNotificationStatus.mockResolvedValue({ installed: false, suspended: false });
+    await load();
+    expect(document.querySelector(".empty")?.textContent).toContain("enable the notification hook in Connections");
+    expect(linkNamed("Set up AI investigations")?.hidden).toBe(true);
+  });
   it("presents notification-only mode and untrusted report text without executing markup", async () => {
     listInvestigations.mockResolvedValue([
       entry({

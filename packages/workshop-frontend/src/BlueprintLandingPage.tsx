@@ -26,6 +26,9 @@ import { useDialogSelectPortalContainer } from './useDialogSelectPortalContainer
 import { openConnectWindow } from './connectHandoff'
 import { requestAccountResources } from './requestAccountResources'
 import { AuthPopupCancelledError } from './features/native-app/authPopup'
+import { WorkerIssueAutomationSetup } from './features/workers-issues/WorkerIssueAutomationSetup'
+import { WORKER_ISSUE_INBOX_BLUEPRINT } from './features/workers-issues/enableWorkerIssueAutomation'
+import type { CloudflareIssueAutomationConfiguratorRpc } from '../../gatekeeper-cloudflare/src/configurator/cloudflare-configurator-types'
 
 interface Props {
   rpcStub: RpcStub<PublicApi>
@@ -68,6 +71,7 @@ export default function BlueprintLandingPage({ rpcStub }: Props) {
   const [error, setError] = useState<string | null>(null)
 
   const [activeBindingName, setActiveBindingName] = useState<string | null>(null)
+  const [workerIssueSetupBusy, setWorkerIssueSetupBusy] = useState(false)
   const [bindingForm, setBindingForm] = useState<BindingFormState>({})
   const [draftAssignments, setDraftAssignments] = useState<Record<string, BlueprintBindingAssignment>>({})
   const [models, setModels] = useState<AiChatAuthorInfo[]>([])
@@ -610,8 +614,16 @@ export default function BlueprintLandingPage({ rpcStub }: Props) {
     }
   }
 
+  const issueBinding = blueprint?.metadata.bindings.CLOUDFLARE_NOTIFICATIONS
+  const workerIssueSetup = id === WORKER_ISSUE_INBOX_BLUEPRINT && issueBinding?.type === 'gatekeeper' &&
+    issueBinding.resourceTypeId === 'worker-issue-automation'
+
   const handleCreate = async () => {
     if (!authenticatedApi || !blueprint || !id) return
+    if (workerIssueSetup) {
+      openBindingConfigurator('CLOUDFLARE_NOTIFICATIONS')
+      return
+    }
 
     let firstUnresolved = getFirstUnresolvedBindingName()
     if (firstUnresolved) {
@@ -811,12 +823,15 @@ export default function BlueprintLandingPage({ rpcStub }: Props) {
   let meta = blueprint.metadata
   let bindingEntries = Object.entries(meta.bindings)
   let activeBinding = activeBindingName ? meta.bindings[activeBindingName] : undefined
+  const workerIssueDialog = workerIssueSetup && activeBindingName === 'CLOUDFLARE_NOTIFICATIONS'
   let readyCount = bindingEntries.filter(([name]) => usableDraftAssignments[name]).length
   let unresolvedBindingName = getFirstUnresolvedBindingName()
   let remainingCount = bindingEntries.length - readyCount
   let primaryActionLabel: string
   if (!isAuthenticated) {
     primaryActionLabel = 'Log in to create a gadget'
+  } else if (workerIssueSetup) {
+    primaryActionLabel = 'Set up Worker issue automations'
   } else if (unresolvedBindingName !== null) {
     primaryActionLabel = remainingCount > 0
       ? `Configure ${remainingCount} remaining ${remainingCount === 1 ? 'connection' : 'connections'}`
@@ -1017,7 +1032,7 @@ export default function BlueprintLandingPage({ rpcStub }: Props) {
                 </span>
               </div>
               <div className="mb-3 px-1 text-[13px] leading-[18px] font-normal tracking-[-0.25px] text-kumo-subtle">
-                {readyCount === bindingEntries.length
+                {workerIssueSetup ? 'Choose Workers and enable their automations from this page.' : readyCount === bindingEntries.length
                   ? 'Everything is ready. You can change any connection before creating the Gadget.'
                   : `${readyCount} of ${bindingEntries.length} ready. Each connection shows the blueprint's recommended resource when you configure it.`}
               </div>
@@ -1057,7 +1072,7 @@ export default function BlueprintLandingPage({ rpcStub }: Props) {
 
       <Dialog.Root
         open={activeBindingName !== null}
-        onOpenChange={(open) => { if (!open) setActiveBindingName(null) }}
+        onOpenChange={(open) => { if (!open && !workerIssueSetupBusy) setActiveBindingName(null) }}
       >
         <Dialog
           // The configurator iframe measures getBoundingClientRect(), which includes transforms.
@@ -1069,17 +1084,18 @@ export default function BlueprintLandingPage({ rpcStub }: Props) {
               <div className="shrink-0 flex items-start justify-between gap-4 border-b border-kumo-line px-5 py-4">
                 <div className="min-w-0">
                   <Dialog.Title className="text-[17px] leading-6 font-medium tracking-[-0.35px] text-kumo-default">
-                    Configure {activeBinding.title || activeBindingName}
+                    {workerIssueDialog ? 'Set up Worker issue automations' : `Configure ${activeBinding.title || activeBindingName}`}
                   </Dialog.Title>
                   <Dialog.Description className="mt-1 text-[13px] leading-[18px] font-normal tracking-[-0.25px] text-kumo-subtle">
-                    {activeBinding.type === 'gatekeeper' && activeBinding.description
+                    {workerIssueDialog ? 'Choose the Workers, trigger, and optional AI investigation settings, then enable the automations here.'
+                      : activeBinding.type === 'gatekeeper' && activeBinding.description
                       ? activeBinding.description
                       : 'Choose the resource or model this new Gadget should use.'}
                   </Dialog.Description>
                 </div>
                 <Dialog.Close
                   render={(props) => (
-                    <WorkshopIconButton {...props} aria-label="Close">
+                    <WorkshopIconButton {...props} aria-label="Close" disabled={workerIssueSetupBusy}>
                       <X size={16} />
                     </WorkshopIconButton>
                   )}
@@ -1105,10 +1121,16 @@ export default function BlueprintLandingPage({ rpcStub }: Props) {
                   onReadyChange={(ready) => handleGatekeeperReadyChange(activeBindingName, ready)}
                   onCollectorChange={(collect) => handleCollectorChange(activeBindingName, collect)}
                   selectPortalContainer={selectPortalContainer}
+                  lockAccountChooser={workerIssueDialog && workerIssueSetupBusy}
+                  renderResourceConfigurator={workerIssueDialog ? ({ frame, accountId, key }) => (
+                    <WorkerIssueAutomationSetup key={key} api={authenticatedApi} connectionId={accountId}
+                      ui={frame.ui as RpcStub<CloudflareIssueAutomationConfiguratorRpc>}
+                      container={selectPortalContainer} onBusyChange={setWorkerIssueSetupBusy} />
+                  ) : undefined}
                 />
               </div>
 
-              <div className="shrink-0 flex items-center justify-end gap-2 border-t border-kumo-line px-5 py-3">
+              {!workerIssueDialog && <div className="shrink-0 flex items-center justify-end gap-2 border-t border-kumo-line px-5 py-3">
                 <WorkshopButton onClick={() => setActiveBindingName(null)}>
                   Cancel
                 </WorkshopButton>
@@ -1119,7 +1141,7 @@ export default function BlueprintLandingPage({ rpcStub }: Props) {
                 >
                   Save connection
                 </WorkshopButton>
-              </div>
+              </div>}
             </>
           )}
         </Dialog>
@@ -1404,6 +1426,8 @@ function BindingField({
   onReadyChange,
   onCollectorChange,
   selectPortalContainer,
+  lockAccountChooser,
+  renderResourceConfigurator,
 }: {
   name: string
   binding: BlueprintBinding
@@ -1422,6 +1446,8 @@ function BindingField({
   onReadyChange: (ready: boolean) => void
   onCollectorChange: (collect: (() => Promise<string>) | null) => void
   selectPortalContainer?: HTMLElement | null
+  lockAccountChooser?: boolean
+  renderResourceConfigurator?: (frame: FrameState) => ReactNode
 }) {
   const title = binding.title || name
 
@@ -1443,6 +1469,8 @@ function BindingField({
         onReconnectAccount={onReconnectAccount}
         onReadyChange={onReadyChange}
         onCollectorChange={onCollectorChange}
+        lockAccountChooser={lockAccountChooser}
+        renderResourceConfigurator={renderResourceConfigurator}
       />
     )
   }
@@ -1586,6 +1614,8 @@ function BlueprintGatekeeperBindingField({
   onReconnectAccount,
   onReadyChange,
   onCollectorChange,
+  lockAccountChooser,
+  renderResourceConfigurator,
 }: {
   title: string
   binding: Extract<BlueprintBinding, { type: 'gatekeeper' }>
@@ -1602,6 +1632,8 @@ function BlueprintGatekeeperBindingField({
   onReconnectAccount: (accountId: number) => void
   onReadyChange: (ready: boolean) => void
   onCollectorChange: (collect: (() => Promise<string>) | null) => void
+  lockAccountChooser?: boolean
+  renderResourceConfigurator?: (frame: FrameState) => ReactNode
 }) {
   const toasts = useKumoToastManager()
   const vendor = useMemo(
@@ -1766,7 +1798,7 @@ function BlueprintGatekeeperBindingField({
 
   return (
     <div className="space-y-4">
-      <AccountChooser
+      <div inert={lockAccountChooser}><AccountChooser
         accounts={matchingAccounts}
         selectedAccountId={selectedAccountId}
         vendorId={vendor.id}
@@ -1786,7 +1818,7 @@ function BlueprintGatekeeperBindingField({
         )}
         onGrantAccess={(id) => onGrantAccountResources(id, missingResourceTypeIdsFor(id))}
         onReconnect={onReconnectAccount}
-      />
+      /></div>
 
       {unusableAccountCount > 0 && (
         <Banner
@@ -1808,7 +1840,9 @@ function BlueprintGatekeeperBindingField({
           )}
 
           {!hasMissingResourceGrants && (
-            <ResourceConfiguratorHost
+            renderResourceConfigurator && frameState
+              ? renderResourceConfigurator(frameState)
+              : <ResourceConfiguratorHost
               frame={frameState?.frame ?? null}
               frameKey={frameState?.key ?? null}
               loading={frameLoading}

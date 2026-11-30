@@ -13,17 +13,18 @@
     "name": "Cloudflare",
     "id": "agent@cloudflare.com"
   },
-  "revision": 3,
+  "revision": 5,
   "created": "2026-10-27T00:00:00.000Z",
-  "version": 3,
-  "lastUpdated": "2026-11-02T00:00:00.000Z",
+  "version": 5,
+  "lastUpdated": "2026-11-27T00:00:00.000Z",
   "bindings": {
     "CLOUDFLARE_NOTIFICATIONS": {
       "type": "gatekeeper",
-      "title": "Cloudflare Notifications",
-      "description": "Receive issue notifications for the selected account.",
+      "title": "Worker issue automation",
+      "description": "Select a Worker and when to receive its issue notifications.",
       "gatekeeperName": "cloudflare",
-      "typeUrlPattern": "https://dash.cloudflare.com/:accountId/notifications"
+      "resourceTypeId": "worker-issue-automation",
+      "typeUrlPattern": "https://dash.cloudflare.com/:accountId/workers/services/view/:workerName/production/issues/automation/:trigger/:value"
     }
   }
 }

@@ -13,13 +13,25 @@ when opened, and polling pauses while the tab is hidden. The UI restates the OS 
 including its orange brand and link colours (the sandboxed frame cannot load Kumo), and follows the viewer's light or dark scheme.
 
 This inbox accepts authenticated Real-Time Issues notifications only for its configured account
-and Worker. Connect it from the dashboard's Cloudflare OS destination setup and enable its
-notification hook. The only required binding is `CLOUDFLARE_NOTIFICATIONS`; receiving notifications
-does not require a language model or telemetry access. The dashboard owns automation policy creation.
+and Worker. In Cloudflare OS, open the **Worker issue inbox** blueprint, select a Cloudflare account
+and one or more Workers, and choose an occurrence threshold or a recurrence trigger. Review the
+batch and select **Create and enable** to provision each automation and its dedicated notification
+policy. You can open each active inbox or retry unsuccessful setups from the same screen. Use
+**Connections** to manage the hooks later.
+
+Automations for the same Worker share its inbox. Adding another trigger to an older inbox may
+require updating it from the blueprint first. The only required binding is
+`CLOUDFLARE_NOTIFICATIONS`, and receiving notifications does not require a language model. Inboxes
+created as Dashboard destinations keep their account-wide Notifications binding and their existing
+Dashboard-managed rules.
 
 ## Optional AI investigations
 
-After saving the automation, the dashboard offers AI investigation setup for this same inbox. The
+In OS setup, choose notifications only, on-request investigations, or automatic investigations. AI
+investigations use the chosen model and time limit and read telemetry for that Worker. When adding a
+trigger to an existing inbox, use its existing investigation settings.
+
+After saving a Dashboard automation, the Dashboard offers AI investigation setup for the same inbox. The
 inbox page links to the same OS setup (`/setup/workers-issues` with no dashboard origin, naming its
 workspace and destination), so investigations can be set up later from the workspace. Either way
 OS reuses an available preferred language model, or asks the user to choose one, and authorizes
