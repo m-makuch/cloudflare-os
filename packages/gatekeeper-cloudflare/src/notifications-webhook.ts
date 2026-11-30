@@ -73,10 +73,17 @@ export function parseNotificationWebhookPath(
   return { userObjectId: match[1]!.toLowerCase(), accountId: match[2]!.toLowerCase() };
 }
 
-/** A destination test has only text; its wording is provider-owned and may change. */
+/** A provider destination probe may include metadata around the documented test text. */
 export function isWebhookTest(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  return Object.keys(value).length === 1 && "text" in value && typeof value.text === "string";
+  const { text, alert_type, policy_id, policy_name, data, alert_event, alert_correlation_id } = value as Record<string, unknown>;
+  if (typeof text !== "string") return false;
+  if (Object.keys(value).length === 1) return true;
+  // Live ANS probes can carry the destination name and timestamp. Recognize the documented
+  // message only if there is no alert evidence or routing information to discard.
+  return /^Hello World!\s+This is a test message sent from https:\/\/cloudflare\.com[./]/i.test(text.trim()) &&
+    [alert_type, policy_id, policy_name, data, alert_event, alert_correlation_id]
+      .every(field => field === undefined || field === null || field === "");
 }
 
 /** Parse the generic ANS envelope. No fixed alert-type enumeration or event_id assumption. */

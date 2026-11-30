@@ -1,7 +1,7 @@
 import { canonicalNotificationPolicy, notificationPolicyIdentity } from "./notification-policy.js";
 import type { CloudflareNotificationPolicySettings } from "./types.js";
 import { readTextCapped } from "@gadgets/gatekeeper-kit/response-body";
-import { assertCloudflareAccountId } from "./resources.js";
+import { assertCloudflareAccountId, type WorkerIssueAutomation } from "./resources.js";
 
 const API = "https://api.cloudflare.com/client/v4";
 
@@ -25,7 +25,7 @@ export class NotificationsApiError extends Error {
           : "") +
         (status === 422 &&
         (operation === "POST webhook destination" || operation === "PUT webhook destination")
-          ? " Cloudflare rejected the webhook configuration. Check that this installation's public HTTPS notification receiver URL is valid and resolves in DNS, then retry."
+           ? " Cloudflare could not validate the webhook destination. Ask your installation administrator to check the notification receiver and its logs before retrying."
           : ""),
     );
     this.name = "NotificationsApiError";
@@ -93,7 +93,9 @@ async function requestEnvelope(
     throw new NotificationsApiError(
       response.status,
       await errorCodes(response),
-      `${method} ${path.includes("/destinations/webhooks") ? "webhook destination" : "notification policy"}`,
+      `${method} ${path.includes("/issues/automations") ? "Workers Issues automation" :
+        path.includes("/scripts-search") ? "Worker listing" :
+        path.includes("/destinations/webhooks") ? "webhook destination" : "notification policy"}`,
     );
   const envelope = object(JSON.parse(await readTextCapped(response)));
   if (envelope.success !== true) throw new Error("Cloudflare Notifications rejected the request.");
@@ -221,9 +223,11 @@ async function policyMarker(
   ownerId: string,
   alertType: string,
   settings?: CloudflareNotificationPolicySettings,
+  automationHookId?: string,
 ): Promise<string> {
   if (!/^[a-f\d]{64}$/i.test(ownerId) || !/^[a-z][a-z0-9_]{0,99}$/.test(alertType))
     throw new Error("Invalid notification policy owner or alert type.");
+  if (automationHookId) return `Cloudflare OS Workers Issues ${ownerId} ${id(automationHookId)}`;
   const identity = await notificationPolicyIdentity(alertType, settings);
   if (!identity) return `Cloudflare OS managed ${ownerId} ${alertType}`;
   return `Cloudflare OS managed v2 ${ownerId} ${identity}`;
@@ -279,11 +283,12 @@ export async function provisionNotificationPolicy(
   ownerId: string,
   settings?: CloudflareNotificationPolicySettings,
   recovery?: { previousWebhookId: string; policyId?: string },
+  automationHookId?: string,
 ): Promise<NotificationPolicy> {
   const root = `/accounts/${assertCloudflareAccountId(accountId)}/alerting/v3/policies`;
   const destination = id(webhookId);
   const canonical = canonicalNotificationPolicy(settings);
-  const description = await policyMarker(ownerId, alertType, canonical);
+  const description = await policyMarker(ownerId, alertType, canonical, automationHookId);
   const policies = await list(token, root);
   const matches = policies.filter((item) => item.description === description);
   if (matches.length > 1)
@@ -302,6 +307,9 @@ export async function provisionNotificationPolicy(
   const knownId = recovery?.policyId ? id(recovery.policyId) : undefined;
   if (knownId && policies.some((item) => sameId(id(item.id), knownId) && item !== matches[0]))
     throw changed();
+  if (automationHookId && knownId && (!matches[0] || !sameId(id(matches[0].id), knownId))) {
+    throw new Error("The notification policy linked to this Workers Issues automation is missing. Disable and enable the hook to recreate it.");
+  }
   if (matches[0]) {
     const existing = matches[0];
     if (!sameConfiguration(existing)) throw changed();
@@ -372,18 +380,83 @@ export async function removeNotificationPolicy(
   webhookId: string,
   known?: NotificationPolicy,
   settings?: CloudflareNotificationPolicySettings,
+  automationHookId?: string,
 ): Promise<void> {
   const root = `/accounts/${assertCloudflareAccountId(accountId)}/alerting/v3/policies`;
   const canonical = canonicalNotificationPolicy(settings);
-  const description = await policyMarker(ownerId, alertType, canonical);
+  const description = await policyMarker(ownerId, alertType, canonical, automationHookId);
   const destination = id(webhookId);
-  const matches = (await list(token, root)).filter(
-    (item) =>
-      item.description === description &&
-      item.alert_type === alertType &&
-      policyWebhookIds(item.mechanisms).includes(destination),
-  );
+  const matches = (await list(token, root)).filter((item) => {
+    if (item.description !== description || item.alert_type !== alertType) return false;
+    return automationHookId
+      ? hasOnlyPolicyDestination(item.mechanisms, destination) ||
+        (!!known && sameId(id(item.id), known.policyId) && Object.values(object(item.mechanisms))
+          .every(entries => Array.isArray(entries) && entries.length === 0))
+      : policyWebhookIds(item.mechanisms).includes(destination);
+  });
   const policyIds = new Set(matches.map((item) => id(item.id)));
-  if (known) policyIds.add(id(known.policyId));
+  if (known && !automationHookId) policyIds.add(id(known.policyId));
   for (const policyId of policyIds) await request(token, `${root}/${policyId}`, "DELETE");
+}
+
+export async function searchNotificationWorkers(token: string, accountId: string, query: string, page: number) {
+  if (!Number.isSafeInteger(page) || page < 1 || page > 1000 || query.length > 128)
+    throw new Error("Invalid Worker search.");
+  const params = new URLSearchParams({ page: String(page), per_page: "50" });
+  if (query.trim()) params.set("name", query.trim());
+  const response = await requestEnvelope(token,
+    `/accounts/${assertCloudflareAccountId(accountId)}/workers/scripts-search?${params}`);
+  if (!Array.isArray(response.result)) throw new Error("Invalid Worker list.");
+  const names = response.result.map(worker => object(worker).script_name).filter(
+    (name): name is string => typeof name === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(name));
+  const info = response.result_info === undefined ? undefined : object(response.result_info);
+  const more = typeof info?.total_count === "number" && typeof info.per_page === "number"
+    ? page * info.per_page < info.total_count : response.result.length === 50;
+  return { names: [...new Set(names)], nextPage: more && page < 1000 ? page + 1 : null };
+}
+
+const issueAutomationRoot = (accountId: string) =>
+  `/accounts/${assertCloudflareAccountId(accountId)}/workers/observability/issues/automations`;
+
+function issueAutomationName(hookId: string) {
+  return `Cloudflare OS · ${id(hookId)}`;
+}
+
+async function findIssueAutomation(token: string, accountId: string, hookId: string, config: WorkerIssueAutomation) {
+  const result = object(await request(token, `${issueAutomationRoot(accountId)}?${new URLSearchParams({ service: config.workerName })}`));
+  if (!Array.isArray(result.automations)) throw new Error("Invalid Workers Issues automation list.");
+  const matches = result.automations.map(object).filter(rule => rule.name === issueAutomationName(hookId));
+  if (matches.length > 1) throw new Error("Multiple Workers Issues automations match this hook.");
+  return matches[0];
+}
+
+function checkIssueAutomation(rule: Record<string, unknown>, policyId: string, config: WorkerIssueAutomation): string {
+  if (rule.scope !== "service" || rule.serviceType !== "workers" || rule.service !== config.workerName ||
+      typeof rule.ansPolicyId !== "string" || !sameId(rule.ansPolicyId, policyId) ||
+      (config.trigger === "occurrences"
+        ? rule.triggerType !== "occurrence_threshold" || rule.threshold !== config.value
+        : rule.triggerType !== "recurrence_after_inactivity" || rule.inactivitySeconds !== config.value * 3600)) {
+    throw new Error("The Workers Issues automation was changed in Cloudflare.");
+  }
+  return id(rule.id);
+}
+
+/** Recover a lost POST by the per-hook name and check its destination and trigger before adopting. */
+export async function provisionIssueAutomation(token: string, accountId: string, hookId: string,
+                                              policyId: string, config: WorkerIssueAutomation): Promise<void> {
+  const rule = await findIssueAutomation(token, accountId, hookId, config) ??
+    object(object(await request(token, issueAutomationRoot(accountId), "POST", {
+      name: issueAutomationName(hookId), policyId: id(policyId), service: config.workerName, enabled: true,
+      ...(config.trigger === "occurrences"
+        ? { afterOccurrences: config.value } : { afterInactivitySeconds: config.value * 3600 }),
+    })).automation);
+  checkIssueAutomation(rule, policyId, config);
+  if (rule.enabled !== true) throw new Error("The Workers Issues automation is disabled in Cloudflare.");
+}
+
+export async function removeIssueAutomation(token: string, accountId: string, hookId: string,
+                                           policyId: string, config: WorkerIssueAutomation): Promise<void> {
+  const rule = await findIssueAutomation(token, accountId, hookId, config);
+  if (!rule) return;
+  await request(token, `${issueAutomationRoot(accountId)}/${checkIssueAutomation(rule, policyId, config)}`, "DELETE");
 }

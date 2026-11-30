@@ -140,12 +140,32 @@ class SubscriptionTestQueue extends RpcTarget implements ApprovalQueue {
 }
 
 export class TestHooks extends DurableObject<Env> {
-  async subscribeNotification(props: { userObjectId: string; accountId: string }, subscription: CloudflareNotificationSubscription): Promise<{ descriptions: HookDescription[]; error: string | null }> {
-    const gatekeeper = this.ctx.facets.get<CloudflareNotificationsGatekeeper>("notifications", () => ({
+  #notifications(props: { userObjectId: string; accountId: string }) {
+    return this.ctx.facets.get<CloudflareNotificationsGatekeeper>("notifications", () => ({
       class: this.ctx.exports.CloudflareNotificationsGatekeeper({ props }),
     }));
+  }
+
+  async readNotificationStatus(props: { userObjectId: string; accountId: string }): Promise<void> {
+    using session = await this.#notifications(props).startSession(new NotificationTestQueue());
+    await session.getStatus();
+  }
+
+  async verifyNotificationObserverAccess(props: { userObjectId: string; accountId: string }, subresources: string[]) {
+    using verifier = new RpcStub(new TestVerifier(true));
+    try {
+      return await this.#notifications(props).verifyObserverAccess(
+        [{ id: "collaborator", verifier: verifier as unknown as Fetcher<GatekeeperUserVerifier> }],
+        subresources,
+      );
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  async subscribeNotification(props: { userObjectId: string; accountId: string }, subscription: CloudflareNotificationSubscription): Promise<{ descriptions: HookDescription[]; error: string | null }> {
     const queue = new SubscriptionTestQueue();
-    using session = await gatekeeper.startSession(queue);
+    using session = await this.#notifications(props).startSession(queue);
     using callback = new RpcStub(new NotificationTestCallback("approval-test"));
     try {
       await session.subscribe(callback, subscription);
@@ -347,7 +367,7 @@ let callbackBarrier: Promise<void> | undefined;
 let releaseCallback: (() => void) | undefined;
 let callbackBlocked: Promise<void> = Promise.resolve();
 let markCallbackBlocked: (() => void) | undefined;
-class NotificationTestQueue extends RpcTarget {
+class NotificationTestQueue extends SubscriptionTestQueue {
   async authorizeObservation(description: ObservationDescription): Promise<void> {
     notificationEvents.push("authorize");
     notificationObservations.push(description);

@@ -1,4 +1,4 @@
-import type { ConfiguratorUIOption } from "@gadgets/configurator-ui";
+import type { ConfiguratorUIHierarchyPage, ConfiguratorUIOption } from "@gadgets/configurator-ui";
 
 export type CloudflareAccountConfiguratorValues = {
   accountId?: string | null;
@@ -15,6 +15,10 @@ export interface CloudflareAccountConfiguratorRpc {
 
 export interface CloudflareWorkerConfiguratorRpc extends CloudflareAccountConfiguratorRpc {
   listWorkers(accountId: string, query: string): Promise<ConfiguratorUIOption[]>;
+}
+
+export interface CloudflareIssueAutomationConfiguratorRpc extends CloudflareAccountConfiguratorRpc {
+  listIssueWorkers(accountId: string, query: string, cursor: string | null): Promise<ConfiguratorUIHierarchyPage>;
 }
 
 export type CloudflareNotificationsConfiguratorValues = CloudflareAccountConfiguratorValues & {
