@@ -4,6 +4,7 @@
 // the scripts the build wrote, and that the host protocol (handshake, readiness, sizing, collection,
 // error reports) still holds.
 import { join } from "node:path";
+import { readFile } from "node:fs/promises";
 import { build } from "esbuild";
 import { chromium, type Browser, type Frame, type Page } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -101,7 +102,7 @@ export default {
 /** What {@link HOST_SCRIPT} leaves on the host page's global object for the test to read. */
 type HostGlobals = {
   events: unknown[][];
-  frameStub: { collectResourceUrl(): Promise<string> };
+  frameStub: { collectResourceUrl(): Promise<string>; collectResourceUrls(): Promise<string[]> };
 };
 
 /** The Workshop's side, reduced to what the frame sees: `ResourceConfiguratorHost` and a gatekeeper. */
@@ -115,11 +116,17 @@ class Gatekeeper extends RpcTarget {
     return folders.filter(title => title.toLowerCase().includes(query.toLowerCase()))
       .map(title => ({ value: title.toLowerCase(), title }));
   }
+  async listAccounts() { return [{ value: "a".repeat(32), title: "Example account" }]; }
+  async listIssueWorkers(_account, query) {
+    return { items: ["checkout", "invoice"].filter(name => name.startsWith(query))
+      .map(name => ({ id: name, title: name, kind: "leaf" })) };
+  }
 }
 class Host extends RpcTarget {
   get gatekeeper() { return new Gatekeeper(); }
   async getInitialResource() { return null; }
   async getAcceptedResourceUrlPatterns() { return ["https://files.example.com/folders/*"]; }
+  async acceptsResourceBatch() { return location.search === "?batch"; }
   resize(height, layoutHeight) {
     events.push(["resize", height, layoutHeight]);
     document.getElementById("frame").style.height = height + "px";
@@ -133,7 +140,10 @@ class Host extends RpcTarget {
   }
 }
 // A Workshop from before getAcceptedResourceUrlPatterns, as a tab left open across a release runs.
-if (location.search === "?older-workshop") delete Host.prototype.getAcceptedResourceUrlPatterns;
+if (location.search === "?older-workshop") {
+  delete Host.prototype.getAcceptedResourceUrlPatterns;
+  delete Host.prototype.acceptsResourceBatch;
+}
 window.addEventListener("message", event => {
   if (event.data?.type === "handshake") globalThis.frameStub = newMessagePortRpcSession(event.ports[0], new Host());
   else events.push(["message", event.data]);
@@ -210,6 +220,37 @@ const collect = (page: Page) => page.evaluate(async () => {
 });
 
 describe("generated configurator frame", () => {
+  it.each(["?batch", "?older-workshop"])("collects Worker automations from the sandbox in %s mode", async query => {
+    const source = await readFile(join(import.meta.dirname,
+      "../../gatekeeper-cloudflare/src/configurator/worker-issue-automation-configurator-ui.tsx"), "utf8");
+    const { page, frame, events, consoleErrors } = await host(await frameHtml(source, false), query);
+    try {
+      await frame().getByRole("combobox", { name: "Cloudflare account" }).click();
+      await frame().getByRole("option", { name: "Example account" }).click();
+      const search = frame().getByRole("searchbox", { name: "Search Workers…" });
+      const results = frame().getByRole("listbox", { name: "Search results" });
+      await search.fill("check");
+      await results.locator('xpath=self::*[not(@aria-busy="true")]').getByRole("option", { name: "checkout", exact: true }).click({ timeout: 3000 });
+      const url = (name: string) => `https://dash.cloudflare.com/${"a".repeat(32)}/workers/services/view/${name}/production/issues/automation/occurrences/1`;
+      if (query === "?batch") {
+        await search.fill("invo");
+        await results.getByRole("option", { name: "invoice", exact: true }).click({ timeout: 3000 });
+        await frame().getByRole("button", { name: "Remove checkout" }).waitFor({ timeout: 3000 });
+        await frame().getByRole("button", { name: "Remove invoice" }).waitFor({ timeout: 3000 });
+        await expect.poll(async () => (await events()).filter(([kind]) => kind === "ready").at(-1)).toEqual(["ready", true]);
+        expect(await page.evaluate(async () => [...await (globalThis as unknown as HostGlobals).frameStub.collectResourceUrls()]))
+          .toEqual([url("checkout"), url("invoice")]);
+        expect((await collect(page)).error).toMatch(/batch mode/);
+      } else {
+        await expect.poll(async () => (await events()).filter(([kind]) => kind === "ready").at(-1)).toEqual(["ready", true]);
+        expect(await collect(page)).toEqual({ url: url("checkout") });
+      }
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
+
   it("runs under its own policy and completes the host protocol", async () => {
     const { page, frame, events, consoleErrors } = await host(await frameHtml(FOLDER_PICKER, false));
     try {

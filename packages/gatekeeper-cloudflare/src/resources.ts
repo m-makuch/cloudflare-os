@@ -1,6 +1,6 @@
 import type { SupportedResource } from "@gadgets/workshop-shared/gatekeeper";
 import { formatSubresourceId, parseSubresourceId } from "@gadgets/gatekeeper-kit/subresource-ids";
-import { DASHBOARD_ORIGIN, assertCloudflareAccountId, workerDashboardUrl } from "./worker-resource-urls.js";
+import { DASHBOARD_ORIGIN, WORKER_ISSUE_AUTOMATION_URL_PATTERN, assertCloudflareAccountId, workerDashboardUrl } from "./worker-resource-urls.js";
 export {
   assertCloudflareAccountId, isWorkerIssueAutomationValue, parseWorkerIssueAutomationUrl,
   workerIssueAutomationUrl, workerObservabilityUrl, type WorkerIssueAutomation,
@@ -176,7 +176,7 @@ export const NOTIFICATIONS_RESOURCE: SupportedResource = {
 export const NOTIFICATIONS_SCOPE = "notifications.write";
 export const WORKER_ISSUE_AUTOMATION_RESOURCE: SupportedResource = {
   id: "worker-issue-automation",
-  urlPattern: `${DASHBOARD_ORIGIN}/:accountId/workers/services/view/:workerName/production/issues/automation/:trigger/:value`,
+  urlPattern: WORKER_ISSUE_AUTOMATION_URL_PATTERN,
   title: "Worker Issues Automation",
   description: "Receive issue alerts from one Worker when a Workers Issues automation fires.",
   grantable: true,

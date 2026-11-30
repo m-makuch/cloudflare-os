@@ -28,7 +28,6 @@ import { requestAccountResources } from './requestAccountResources'
 import { AuthPopupCancelledError } from './features/native-app/authPopup'
 import { WorkerIssueAutomationSetup } from './features/workers-issues/WorkerIssueAutomationSetup'
 import { WORKER_ISSUE_INBOX_BLUEPRINT } from './features/workers-issues/enableWorkerIssueAutomation'
-import type { CloudflareIssueAutomationConfiguratorRpc } from '../../gatekeeper-cloudflare/src/configurator/cloudflare-configurator-types'
 
 interface Props {
   rpcStub: RpcStub<PublicApi>
@@ -1123,8 +1122,7 @@ export default function BlueprintLandingPage({ rpcStub }: Props) {
                   selectPortalContainer={selectPortalContainer}
                   lockAccountChooser={workerIssueDialog && workerIssueSetupBusy}
                   renderResourceConfigurator={workerIssueDialog ? ({ frame, accountId, key }) => (
-                    <WorkerIssueAutomationSetup key={key} api={authenticatedApi} connectionId={accountId}
-                      ui={frame.ui as RpcStub<CloudflareIssueAutomationConfiguratorRpc>}
+                     <WorkerIssueAutomationSetup key={key} api={authenticatedApi} connectionId={accountId} frame={frame}
                       container={selectPortalContainer} onBusyChange={setWorkerIssueSetupBusy} />
                   ) : undefined}
                 />
