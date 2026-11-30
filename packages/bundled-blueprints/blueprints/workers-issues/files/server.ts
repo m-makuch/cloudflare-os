@@ -71,9 +71,10 @@ interface ReleasesBinding {
 /** Only capabilities explicitly bound to this gadget, never the host Worker's environment. */
 interface GadgetEnv {
   CLOUDFLARE_NOTIFICATIONS: {
+    getConfiguredWorker(): Promise<WorkerScope | null>;
     subscribe(
       callback: RpcStub<NotificationCallback>,
-      subscription: {
+      subscription?: {
         alertType: string;
         createPolicy: boolean;
       },
@@ -364,12 +365,57 @@ export class Gadget extends DurableObject<GadgetEnv, unknown> implements WorkerI
   }
 
   async initialize(scope: WorkerScope): Promise<void> {
+    const configured = await this.env.CLOUDFLARE_NOTIFICATIONS.getConfiguredWorker();
+    await this.initializeScope(scope, configured);
+  }
+
+  async initializeFromConnection(): Promise<boolean> {
+    const configured = await this.env.CLOUDFLARE_NOTIFICATIONS.getConfiguredWorker();
+    if (!configured) return false;
+    await this.initializeScope(configured, configured);
+    return true;
+  }
+
+  async registerAutomationHook(bindingName: string): Promise<void> {
+    if (bindingName !== "CLOUDFLARE_NOTIFICATIONS" &&
+        !/^WORKER_ISSUE_(?:OCCURRENCES|RECURRENCE)_[1-9][0-9]*$/.test(bindingName)) {
+      throw new Error("Invalid Worker issue automation binding.");
+    }
+    const primary = this.env.CLOUDFLARE_NOTIFICATIONS;
+    const binding = Reflect.get(this.env, bindingName) as GadgetEnv["CLOUDFLARE_NOTIFICATIONS"] | undefined;
+    const [scope, configured] = await Promise.all([
+      primary.getConfiguredWorker(), binding?.getConfiguredWorker(),
+    ]);
+    const saved = await this.ctx.storage.get<WorkerScope>("scope");
+    // Dashboard-created inboxes have an account-level destination and an initialized Worker
+    // scope. Leave their original hook intact when attaching a managed automation.
+    const expected = scope ?? saved;
+    if (!expected || !configured || expected.accountId !== configured.accountId ||
+        expected.workerName !== configured.workerName || !binding) {
+      throw new Error("The automation binding does not belong to this inbox's Worker.");
+    }
+    if (bindingName === "CLOUDFLARE_NOTIFICATIONS" && !(await this.ctx.storage.get("subscribed"))) {
+      await this.initializeScope(expected, configured);
+      return;
+    }
+    if (!saved || saved.accountId !== expected.accountId || saved.workerName !== expected.workerName) {
+      throw new Error("Initialize this Worker's inbox before adding another automation.");
+    }
+    using callback: RpcStub<NotificationCallback> = await this.ctx.restore({ kind: "notification" });
+    await binding.subscribe(callback);
+  }
+
+  private async initializeScope(scope: WorkerScope, configured: WorkerScope | null): Promise<void> {
     if (
       !scope ||
       !/^[a-f\d]{32}$/.test(scope.accountId) ||
-      !/^[a-z\d_-]{1,63}$/i.test(scope.workerName)
+      !/^[a-z\d_-]{1,128}$/i.test(scope.workerName)
     ) {
       throw new Error("Invalid Worker scope.");
+    }
+    if (configured &&
+        (configured.accountId !== scope.accountId || configured.workerName !== scope.workerName)) {
+      throw new Error("The connection is configured for a different Worker.");
     }
     const previous = await this.ctx.storage.get<WorkerScope>("scope");
     if (
@@ -380,7 +426,7 @@ export class Gadget extends DurableObject<GadgetEnv, unknown> implements WorkerI
     }
     if (this.initializing) {
       await this.initializing;
-      return this.initialize(scope);
+      return this.initializeScope(scope, configured);
     }
     this.initializing = (async () => {
       await this.ctx.storage.put("scope", {
@@ -391,10 +437,14 @@ export class Gadget extends DurableObject<GadgetEnv, unknown> implements WorkerI
         using callback: RpcStub<NotificationCallback> = await this.ctx.restore({
           kind: "notification",
         });
-        await this.env.CLOUDFLARE_NOTIFICATIONS.subscribe(callback, {
-          alertType: "workers_observability_real_time_issue",
-          createPolicy: false,
-        });
+        if (configured) {
+          await this.env.CLOUDFLARE_NOTIFICATIONS.subscribe(callback);
+        } else {
+          await this.env.CLOUDFLARE_NOTIFICATIONS.subscribe(callback, {
+            alertType: "workers_observability_real_time_issue",
+            createPolicy: false,
+          });
+        }
         await this.ctx.storage.put("subscribed", true);
       }
     })();
@@ -409,7 +459,7 @@ export class Gadget extends DurableObject<GadgetEnv, unknown> implements WorkerI
     return this.env.CLOUDFLARE_NOTIFICATIONS.getStatus();
   }
 
-  async getSetupStatus() {
+  async getSetupStatus(): Promise<InboxSetupStatus> {
     const fixes = await this.ctx.storage.get<FixSetup>("fixes");
     const scope = await this.ctx.storage.get<WorkerScope>("scope");
     // Display the bound spawner's settings, not a copy that can drift when its bindings change.
@@ -418,6 +468,7 @@ export class Gadget extends DurableObject<GadgetEnv, unknown> implements WorkerI
       : undefined;
     return {
       ...scope,
+      canAddManagedAutomation: true,
       investigationsEnabled: Boolean(await this.ctx.storage.get("investigationsEnabled")),
       investigatorReady: Boolean(scope && this.env.INVESTIGATOR),
       ...(investigator ? { investigator } : {}),

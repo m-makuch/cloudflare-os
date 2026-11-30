@@ -36,7 +36,7 @@ class UncertainBindingError extends Error {
  * fails. A lost response may already have committed it, so a failure is read back first.
  * @throws The failure, or `UncertainBindingError` when the binding cannot even be read.
  */
-const replaceBinding = async (
+export const replaceBinding = async (
   gadget: RpcStub<GadgetClient>,
   name: string,
   target: Awaited<ReturnType<GatekeeperClient<never>["getId"]>>,
