@@ -68,6 +68,10 @@ class Host extends RpcTarget implements ResourceConfiguratorHost {
     return [...this.setup().acceptedResourceUrlPatterns]
   }
 
+  async acceptsResourceBatch() {
+    return false
+  }
+
   resize(full: number, layout: number) {
     if (typeof layout === 'number' && layout <= UNDRAWN) return
     const drawn = height(full)
