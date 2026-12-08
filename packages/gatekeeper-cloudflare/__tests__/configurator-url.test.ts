@@ -31,7 +31,8 @@ const noUi = new Proxy({}, {
 
 describe("configurator resource URLs", () => {
   it.each([["occurrences", 3], ["recurrence", 8760]] as const)("round-trips a %s automation", (trigger, value) => {
-    const values = { accountId: ACCOUNT_ID, workerName: "api-worker", trigger, value: String(value) };
+    const initialValues = { accountId: ACCOUNT_ID, workerName: "api-worker", trigger, value: String(value) };
+    const values = { ...initialValues, workerNames: null };
     const url = automationConfigurator.resourceUrl!({ values, ui: noUi }) as string;
     expect(automationConfigurator.isReady!({ values })).toBe(true);
     expect(parseWorkerIssueAutomationUrl(url)).toEqual({
@@ -39,11 +40,11 @@ describe("configurator resource URLs", () => {
     });
     expect(automationConfigurator.initialValuesFromResourceUrl!({
       resourceUrl: url, resourceUrlPattern: WORKER_ISSUE_AUTOMATION_RESOURCE.urlPattern, ui: noUi,
-    })).toEqual(values);
+    })).toEqual(initialValues);
   });
 
   it("rejects an inactivity period longer than 365 days in both the form and the server", () => {
-    const values = { accountId: ACCOUNT_ID, workerName: "api-worker", trigger: "recurrence", value: "8761" };
+    const values = { accountId: ACCOUNT_ID, workerName: "api-worker", workerNames: null, trigger: "recurrence", value: "8761" };
     expect(automationConfigurator.isReady!({ values })).toBe(false);
     const url = automationConfigurator.resourceUrl!({ values, ui: noUi }) as string;
     expect(() => parseWorkerIssueAutomationUrl(url)).toThrow();

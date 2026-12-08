@@ -55,10 +55,12 @@ export default {
           }} />
       </Field>}
       {acceptsResourceBatch && accountId && <Section title={`${selected.length} selected`}>
-        {selected.map(name => <Button key={name} variant="secondary"
-          onClick={() => setValues({ workerNames: selected.filter(worker => worker !== name).join(",") || null })}>
-          Remove {name}
-        </Button>)}
+        {selected.map(name => <div key={name}>
+          <Button variant="secondary"
+            onClick={() => setValues({ workerNames: selected.filter(worker => worker !== name).join(",") || null })}>
+            Remove {name}
+          </Button>
+        </div>)}
       </Section>}
       {hasSelection && <Field label="Trigger">
         <RadioCards value={trigger} onChange={next => setValues({ trigger: next, value: "1" })} options={[
