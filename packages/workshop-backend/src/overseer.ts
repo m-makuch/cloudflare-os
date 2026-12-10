@@ -19443,9 +19443,13 @@ class SpawnedAgentImpl extends NativeRpcTarget implements SpawnedAgent {
 @validateRpc()
 class AgentSpawnerQueueImpl extends ApprovalQueueImpl implements AgentSpawnerQueue {
   async getSpawnerConfiguration(creatorUserId?: string): Promise<AgentSpawnerConfiguration> {
-    let {config} = this.#spawner();
+    let spawnerRecord = this.impl.storage.gatekeepers.get(this.gatekeeperId);
+    if (spawnerRecord?.creationSpec?.type !== "agentSpawner") {
+      throw new Error("This agent spawner has been deleted.");
+    }
+    let {config} = spawnerRecord.creationSpec;
     let modelName: string | null = null;
-    let userId = creatorUserId ?? this.impl.ownerId;
+    let userId = spawnerRecord.creatorUserId ?? creatorUserId ?? this.impl.ownerId;
     if (config.modelId && userId) {
       let user = this.impl.users.get(this.impl.users.idFromString(userId));
       // A removed/disabled model must not hide the rest of the saved configuration.
