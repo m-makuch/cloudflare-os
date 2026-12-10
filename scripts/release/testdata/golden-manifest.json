@@ -70,6 +70,12 @@
             "CloudflareNotificationReceiver"
           ],
           "tag": "v2"
+        },
+        {
+          "new_sqlite_classes": [
+            "CloudflareWorkerReleasesGatekeeper"
+          ],
+          "tag": "v3"
         }
       ],
       "modules": [
