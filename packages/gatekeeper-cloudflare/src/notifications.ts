@@ -14,6 +14,7 @@ import type {
   ResourceDescription,
 } from "@gadgets/workshop-shared/gatekeeper";
 import { privateObservers } from "@gadgets/gatekeeper-kit/observers";
+import { DELIVERED_RETENTION_MS, HookDeliveryQueue } from "@gadgets/gatekeeper-kit/hook-delivery-queue";
 import { SerialTaskQueue } from "@gadgets/gatekeeper-kit/serial-queue";
 import { obsContext } from "./observability.js";
 import {
@@ -57,8 +58,6 @@ const logger = obsContext.createLogger({
 const observers = privateObservers(
   "Cloudflare notification bindings are private to their connected owner.",
 );
-const RETENTION_MS = 15 * 24 * 60 * 60 * 1000;
-const MAX_RETAINED_DELIVERIES = 10_000;
 const MAX_HOOKS = 1000;
 const POLICY_CLEANUP_RETRY_MS = 60_000;
 const MAX_POLICY_CLEANUP_RETRY_MS = 60 * 60_000;
@@ -249,15 +248,47 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
   #mutations = new SerialTaskQueue();
   #alarms = new SerialTaskQueue();
   #provisioning?: Promise<void>;
-  #inFlight = new Map<string, Promise<boolean>>();
-  #ensureReceipts(): void {
-    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS notification_receipts (
-      notification_id TEXT NOT NULL, hook_id TEXT NOT NULL, delivered_at INTEGER NOT NULL,
-      PRIMARY KEY(notification_id, hook_id))`);
-    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS notification_deliveries (
-      notification_id TEXT NOT NULL, hook_id TEXT NOT NULL, notification TEXT NOT NULL,
-      attempts INTEGER NOT NULL DEFAULT 0, next_attempt INTEGER NOT NULL,
-      PRIMARY KEY(notification_id, hook_id))`);
+  #inFlight = new Map<string, Promise<void>>();
+  #draining?: Promise<void>;
+  #deliveries = new HookDeliveryQueue<CloudflareNotification>(this.ctx.storage.kv, () =>
+    logger.warn("notification handoff exhausted its retries", { event: "notification.delivery.dropped" }),
+  );
+
+  #migrateDeliveries(): void {
+    const { kv, sql } = this.ctx.storage;
+    if (kv.get("deliveryQueueReady")) return;
+    this.ctx.storage.transactionSync(() => {
+      const tables = new Set(sql.exec<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('notification_receipts', 'notification_deliveries')",
+      ).toArray().map(({ name }) => name));
+      if (tables.has("notification_receipts")) {
+        for (const row of sql.exec<{ hook_id: string; notification_id: string; delivered_at: number }>(
+          "SELECT hook_id, notification_id, delivered_at FROM notification_receipts WHERE delivered_at > ?",
+          Date.now() - DELIVERED_RETENTION_MS,
+        )) {
+          this.#deliveries.restore(row.hook_id, row.notification_id, { deliveredAt: row.delivered_at });
+        }
+        sql.exec("DROP TABLE notification_receipts");
+      }
+      if (tables.has("notification_deliveries")) {
+        for (const row of sql.exec<{
+          hook_id: string;
+          notification_id: string;
+          notification: string;
+          attempts: number;
+          next_attempt: number;
+        }>("SELECT * FROM notification_deliveries")) {
+          this.#deliveries.restore(row.hook_id, row.notification_id, {
+            message: JSON.parse(row.notification),
+            attempts: row.attempts,
+            at: row.next_attempt,
+            bytes: new TextEncoder().encode(row.notification).byteLength,
+          });
+        }
+        sql.exec("DROP TABLE notification_deliveries");
+      }
+      kv.put("deliveryQueueReady", true);
+    });
   }
 
   #account(userObjectId: string) {
@@ -319,15 +350,17 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
   }
   async #clearIdleCleanupAlarm(): Promise<void> {
     await this.#alarms.run(async () => {
+      if (this.ctx.storage.kv.get("suspended")) return;
       const cleanupPending = this.#unusedPolicies().length > 0;
-      this.#ensureReceipts();
-      const pending = this.ctx.storage.sql
-        .exec<{ at: number | null }>("SELECT MIN(next_attempt) AS at FROM notification_deliveries")
-        .one().at;
+      this.#migrateDeliveries();
+      const pending = this.#deliveries.nextDue();
+      const deliveryAt = pending === undefined ? Infinity : Math.max(
+        pending, this.ctx.storage.kv.get<number>("deliveryPausedUntil") ?? 0,
+      );
       const cleanupAt = cleanupPending
         ? (this.ctx.storage.kv.get<number>("policyCleanupAt") ?? Date.now())
         : Infinity;
-      const at = Math.min(pending ?? Infinity, cleanupAt);
+      const at = Math.min(deliveryAt, cleanupAt);
       if (at === Infinity) await this.ctx.storage.deleteAlarm();
       else await this.ctx.storage.setAlarm(at);
       if (!cleanupPending) {
@@ -515,7 +548,6 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
       if (!installation) throw new Error("Notification destination setup is incomplete.");
       if (!needsProvisioning) await this.#reconcileAddress(props, installation);
       await this.#removeRetiredDestinations(props);
-      this.#ensureReceipts();
       const policyKey = await notificationPolicyKey(props.alertType, props.policy);
       props = { ...props, policyKey };
       const priorPolicy = this.ctx.storage.kv.get<PolicyIntent>(policyKey);
@@ -572,11 +604,12 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
       }
       // Arm recovery before removing the hook: the Workshop need not call disable again.
       if (this.#policies().length) await this.#schedulePolicyCleanup();
-      this.ctx.storage.kv.delete(key);
+      this.#migrateDeliveries();
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.kv.delete(key);
+        this.#deliveries.cancel(hookId);
+      });
       disposeHook(existing);
-      this.#ensureReceipts();
-      this.ctx.storage.sql.exec("DELETE FROM notification_receipts WHERE hook_id = ?", hookId);
-      this.ctx.storage.sql.exec("DELETE FROM notification_deliveries WHERE hook_id = ?", hookId);
       for (const [policyKey, policy] of this.#policies()) {
         if (policy.alertType === alertType) await this.#removeUnusedPolicy(policyKey);
       }
@@ -683,9 +716,8 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
       if (key !== "suspended") this.ctx.storage.kv.delete(key);
       if (key.startsWith("hook:")) disposeHook(value as StoredHook);
     }
-    this.#ensureReceipts();
-    this.ctx.storage.sql.exec("DELETE FROM notification_receipts");
-    this.ctx.storage.sql.exec("DELETE FROM notification_deliveries");
+    this.ctx.storage.sql.exec("DROP TABLE IF EXISTS notification_receipts");
+    this.ctx.storage.sql.exec("DROP TABLE IF EXISTS notification_deliveries");
   }
 
   async #removeProviderResources(token: string, owner: NotificationsProps): Promise<void> {
@@ -737,12 +769,9 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
 
   async getStatus(): Promise<CloudflareNotificationStatus> {
     const installation = this.ctx.storage.kv.get<Installation>("installation");
-    this.#ensureReceipts();
-    const pending = this.ctx.storage.sql
-      .exec<{ pending: number; retrying: number }>(
-        "SELECT COUNT(*) AS pending, COALESCE(SUM(attempts > 0), 0) AS retrying FROM notification_deliveries",
-      )
-      .one();
+    const suspended = !!this.ctx.storage.kv.get("suspended");
+    if (!suspended) this.#migrateDeliveries();
+    const pending = suspended ? { pending: 0, retrying: 0 } : this.#deliveries.pendingStats();
     const credentials = installation
       ? await this.#hasCredentials(installation).then(
           (ready) => (ready ? ("ready" as const) : ("reconnect_required" as const)),
@@ -751,7 +780,7 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
       : ("reconnect_required" as const);
     return {
       installed: !!this.ctx.storage.kv.get("setupComplete"),
-      suspended: !!this.ctx.storage.kv.get("suspended"),
+      suspended,
       webhookId: installation?.webhookId,
       policies: this.#policies()
         .filter(([, policy]) => policy.policyId)
@@ -823,11 +852,6 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
     if (!(await this.#account(installation!.userObjectId).hasNotificationGrant())) return 503;
     // Recheck after hashing yielded: a concurrent disconnect must win over new delivery.
     if (this.ctx.storage.kv.get("suspended")) return 410;
-    this.#ensureReceipts();
-    this.ctx.storage.sql.exec(
-      "DELETE FROM notification_receipts WHERE delivered_at < ?",
-      Date.now() - RETENTION_MS,
-    );
     const available = this.#hooks();
     const normalizedId = (id: string | undefined) => id?.replaceAll("-", "").toLowerCase();
     // Historical hooks have no settings: resolve their existing alert-type-only policy in place.
@@ -867,50 +891,28 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
       });
     if (missingRouting && !hooks.length) return 500;
     if (this.ctx.storage.kv.get("suspended")) return 410;
-    const serialized = JSON.stringify(notification);
+    const bytes = new TextEncoder().encode(JSON.stringify(notification)).byteLength;
     try {
       return await this.#alarms.run(async () => {
-        // Serialize scheduling with enqueue/idle cleanup, so a cleared alarm cannot strand an INSERT.
+        // Serialize scheduling with enqueue/idle cleanup, so a cleared alarm cannot strand work.
         if (hooks.length) await this.#scheduleAlarmUnlocked(Date.now() + 1000);
         if (this.ctx.storage.kv.get("suspended")) return 410;
-        const newHooks = hooks.filter(({ props }) => {
-          const current = this.ctx.storage.kv.get<StoredHook>(`hook:${props.hookId}`);
-          disposeHook(current);
-          return (
-            !!current &&
-            !this.ctx.storage.sql
-              .exec(
-                `SELECT 1 FROM notification_receipts WHERE notification_id = ? AND hook_id = ?
-       UNION ALL SELECT 1 FROM notification_deliveries WHERE notification_id = ? AND hook_id = ?`,
-                notification.id,
-                props.hookId,
-                notification.id,
-                props.hookId,
-              )
-              .toArray().length
-          );
-        });
-        const queued = this.ctx.storage.sql
-          .exec<{ count: number; bytes: number }>(
-            "SELECT COUNT(*) AS count, COALESCE(SUM(length(CAST(notification AS BLOB))), 0) AS bytes FROM notification_deliveries",
-          )
-          .one();
+        this.#migrateDeliveries();
+        const newHooks = hooks.filter(({ props }) =>
+          this.#hasHook(props.hookId) && !this.#deliveries.has(props.hookId, notification.id),
+        );
+        const queued = this.#deliveries.pendingStats();
         if (
-          queued.count + newHooks.length > MAX_PENDING_DELIVERIES ||
-          queued.bytes + new TextEncoder().encode(serialized).byteLength * newHooks.length >
-            MAX_PENDING_BYTES
+          queued.pending + newHooks.length > MAX_PENDING_DELIVERIES ||
+          queued.bytes + bytes * newHooks.length > MAX_PENDING_BYTES
         )
           return 503;
-        for (const { props } of newHooks) {
-          this.ctx.storage.sql.exec(
-            "INSERT OR IGNORE INTO notification_deliveries VALUES (?, ?, ?, 0, ?)",
-            notification.id,
-            props.hookId,
-            serialized,
-            Date.now(),
-          );
-        }
-        this.ctx.storage.kv.put("lastReceivedAt", new Date().toISOString());
+        const now = Date.now();
+        this.ctx.storage.transactionSync(() => {
+          for (const { props } of newHooks)
+            this.#deliveries.enqueue(props.hookId, notification.id, notification, now, bytes);
+          this.ctx.storage.kv.put("lastReceivedAt", new Date(now).toISOString());
+        });
         return 204;
       });
     } finally {
@@ -920,127 +922,72 @@ export class CloudflareNotificationReceiver extends DurableObject<NotificationEn
 
   /** Attempt each due subscriber independently; failures stay queued across restarts. */
   async deliverPending(): Promise<void> {
+    await (this.#draining ??= this.#drain().finally(() => { this.#draining = undefined; }));
+  }
+
+  async #drain(): Promise<void> {
     if (this.ctx.storage.kv.get("suspended")) return;
-    this.#ensureReceipts();
+    this.#migrateDeliveries();
+    if (this.#deliveries.nextDue() === undefined) return;
+    // Keep an alarm armed across grant checks and callback execution, including a restart mid-batch.
+    await this.#scheduleAlarm(Date.now() + DELIVERY_RETRY_MS);
     const owner = this.ctx.storage.kv.get<NotificationsProps>("owner");
-    if (owner && !(await this.#account(owner.userObjectId).hasNotificationGrant())) {
-      const nextAttempt = Date.now() + DELIVERY_RETRY_MS;
-      this.ctx.storage.sql.exec(
-        "UPDATE notification_deliveries SET next_attempt = ? WHERE next_attempt < ?",
-        nextAttempt,
-        nextAttempt,
-      );
-      await this.#scheduleAlarm(nextAttempt);
-      return;
-    }
+    const paused = this.#deliveries.pendingStats().pending > 0 &&
+      owner && !(await this.#account(owner.userObjectId).hasNotificationGrant());
     if (this.ctx.storage.kv.get("suspended")) return;
-    const pending = this.ctx.storage.sql
-      .exec<{
-        notification_id: string;
-        hook_id: string;
-        notification: string;
-        attempts: number;
-      }>("SELECT * FROM notification_deliveries WHERE next_attempt <= ? LIMIT 100", Date.now())
-      .toArray();
-    if (pending.length) await this.#scheduleAlarm(Date.now() + DELIVERY_RETRY_MS);
-    await Promise.all(
-      pending.map(async (entry) => {
-        const hook = this.ctx.storage.kv.get<StoredHook>(`hook:${entry.hook_id}`);
-        if (!hook) {
-          this.ctx.storage.sql.exec(
-            "DELETE FROM notification_deliveries WHERE notification_id = ? AND hook_id = ?",
-            entry.notification_id,
-            entry.hook_id,
-          );
-          return;
-        }
-        this.ctx.storage.sql.exec(
-          "UPDATE notification_deliveries SET attempts = attempts + 1, next_attempt = ? WHERE notification_id = ? AND hook_id = ?",
-          Date.now() +
-            Math.min(
-              DELIVERY_RETRY_MS * 2 ** Math.min(entry.attempts, 6),
-              MAX_POLICY_CLEANUP_RETRY_MS,
-            ),
-          entry.notification_id,
-          entry.hook_id,
-        );
-        // Keep the real in-flight promise fenced even after timeout. A hung subscriber must not
-        // prevent future alarm batches or policy cleanup from running.
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        let delivered: boolean;
-        try {
-          delivered = await Promise.race([
-            this.#handoff(hook, JSON.parse(entry.notification)),
-            new Promise<boolean>((resolve) => {
-              timer = setTimeout(() => resolve(false), HANDOFF_TIMEOUT_MS);
-            }),
-          ]);
-        } finally {
-          if (timer !== undefined) clearTimeout(timer);
-        }
-        if (delivered) {
-          this.ctx.storage.sql.exec(
-            "DELETE FROM notification_deliveries WHERE notification_id = ? AND hook_id = ?",
-            entry.notification_id,
-            entry.hook_id,
-          );
-        }
-      }),
-    );
+    if (paused) {
+      this.ctx.storage.kv.put("deliveryPausedUntil", Date.now() + DELIVERY_RETRY_MS);
+    } else {
+      this.ctx.storage.kv.delete("deliveryPausedUntil");
+      await this.#deliveries.run(Date.now(), (hookId, notification) => this.#handoff(hookId, notification));
+    }
     await this.#clearIdleCleanupAlarm();
   }
 
-  #handoff(stored: StoredHook, notification: CloudflareNotification): Promise<boolean> {
-    const key = `${notification.id}:${stored.props.hookId}`;
-    const running = this.#inFlight.get(key);
-    if (running) {
-      disposeHook(stored);
-      return running;
+  async #handoff(hookId: string, notification: CloudflareNotification): Promise<void> {
+    const key = `${notification.id}:${hookId}`;
+    let delivery = this.#inFlight.get(key);
+    if (!delivery) {
+      delivery = this.#deliver(hookId, notification).finally(() => this.#inFlight.delete(key));
+      this.#inFlight.set(key, delivery);
     }
-    const delivery = this.#deliver(stored, notification).finally(() => this.#inFlight.delete(key));
-    this.#inFlight.set(key, delivery);
-    return delivery;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = Symbol("handoff timeout");
+    try {
+      const result = await Promise.race([
+        delivery,
+        new Promise<typeof timeout>((resolve) => {
+          timer = setTimeout(() => resolve(timeout), HANDOFF_TIMEOUT_MS);
+        }),
+      ]);
+      if (result === timeout) {
+        // Stay fenced until the real invocation settles. A late success must not be redelivered.
+        void delivery.then(() => {
+          this.#deliveries.acknowledge(hookId, notification.id, Date.now());
+        }).catch(() => undefined);
+        throw new Error("Notification handoff timed out.");
+      }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
-  async #deliver(stored: StoredHook, notification: CloudflareNotification): Promise<boolean> {
-    const hookId = stored.props.hookId;
+  async #deliver(hookId: string, notification: CloudflareNotification): Promise<void> {
+    if (this.ctx.storage.kv.get("suspended")) return;
+    const stored = this.ctx.storage.kv.get<StoredHook>(`hook:${hookId}`);
+    if (!stored) return;
     try {
-      if (
-        this.ctx.storage.sql
-          .exec(
-            "SELECT 1 FROM notification_receipts WHERE notification_id = ? AND hook_id = ?",
-            notification.id,
-            hookId,
-          )
-          .toArray().length
-      )
-        return true;
       // The persistent initiator checks current workspace authority on every handoff.
       using hook = await stored.initiator.startHook();
       await hook.approvalQueue.authorizeObservation(notificationObservation(notification));
-      if (this.ctx.storage.kv.get("suspended") || !this.#hasHook(hookId)) return false;
+      if (this.ctx.storage.kv.get("suspended") || !this.#hasHook(hookId)) return;
       await hook.callback.onNotification(notification);
-      if (this.ctx.storage.kv.get("suspended") || !this.#hasHook(hookId)) return true;
-      this.ctx.storage.sql.exec(
-        "INSERT OR IGNORE INTO notification_receipts VALUES (?, ?, ?)",
-        notification.id,
-        hookId,
-        Date.now(),
-      );
-      // Bound deduplication storage without retaining event payloads or pending work.
-      this.ctx.storage.sql.exec(
-        `DELETE FROM notification_receipts WHERE rowid IN (
-        SELECT rowid FROM notification_receipts ORDER BY delivered_at DESC LIMIT -1 OFFSET ?
-      )`,
-        MAX_RETAINED_DELIVERIES,
-      );
-      return true;
     } catch {
       logger.warn("notification handoff failed", {
         event: "notification.delivery.failed",
         accountId: stored.props.accountId,
       });
-      return false;
+      throw new Error("Notification handoff failed.");
     } finally {
       disposeHook(stored);
     }

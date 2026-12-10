@@ -307,8 +307,9 @@ Provider requests are fixed-origin, bounded,
 time-limited, and do not follow redirects.
 
 A successful event returns **204 after durable enqueue**, without waiting on workspace callbacks.
-Each matching subscriber has an independent persistent handoff, retried by alarm with one-minute
-exponential backoff capped at one hour. The connection/account queue holds up to 1,000 handoffs and
+Each matching subscriber has an independent persistent handoff in the shared gatekeeper delivery
+queue. The queue retries with exponential backoff starting at one minute and drops the handoff
+after eight unsuccessful attempts. The connection/account queue holds up to 1,000 handoffs and
 16 MiB of serialized payloads; exceeding either bound returns **503**, allowing ANS to retry acceptance.
 Payloads are removed after successful handoff or hook removal. Slow callbacks are time-bounded per
 alarm batch; their actual in-flight promises remain fenced to prevent overlapping attempts in the
@@ -318,13 +319,13 @@ expired grants and surface reconnect-required or transiently unavailable health.
 
 Successful handoffs are remembered per subscriber, so an ANS retry skips subscribers that already
 accepted the event. A SHA-256 of the JSON envelope identifies duplicates while keeping different
-policies and start/end events distinct. Receipts contain no payloads and are retained for up to 15 days,
-bounded to the newest 10,000 receipts per connection/account. Concurrent duplicates share a handoff.
+policies and start/end events distinct. The shared queue remembers finished handoffs for 24 hours
+without retaining their payloads. Concurrent duplicates share a handoff.
 A crash or timeout after a callback commits can still cause redelivery. `notification.id` deduplicates
 identical envelopes, not logical events whose timestamp or evidence was regenerated; use product
 correlation and event-state keys for logical-run idempotency. Delivery order is not guaranteed.
 
-A connection supports 100 hooks. Each callback is preceded by a Cloudflare-specific Workshop
+A connection supports 1,000 hooks. Each callback is preceded by a Cloudflare-specific Workshop
 observation describing the bound account, reported alert type, policy ID, and event state.
 Like Workers Observability reads, these observations are not marked as restricted data: that would
 permanently stop the workspace from taking actions, so an alert could never lead to a pushed fix.

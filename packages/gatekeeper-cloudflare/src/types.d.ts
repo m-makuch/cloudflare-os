@@ -811,7 +811,7 @@ export interface CloudflareNotificationStatus {
   webhookId?: string;
   /** Managed policies. Identical type/settings share a policy within this connection. */
   policies: { alertType: string; policyId: string; policy?: CloudflareNotificationPolicySettings }[];
-  /** Enabled hooks for this Cloudflare account across all of the owner's workspaces (limit 100). */
+  /** Enabled hooks for this Cloudflare account across all of the owner's workspaces. */
   subscribers: number;
   /** Time the last authenticated webhook test succeeded. */
   lastTestAt?: string;

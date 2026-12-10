@@ -23,7 +23,8 @@ export const MAX_DELIVERIES_PER_RUN = 20;
 const MAX_FORGOTTEN_PER_RUN = 500;
 
 /** A queued delivery of `message` to one hook, and when it is next tried. */
-type Pending<Message> = { message: Message; attempts: number; at: number };
+type Pending<Message> = { message: Message; attempts: number; at: number; bytes?: number };
+type PendingIndex = { attempts: number; bytes: number };
 /** A message delivered, skipped or dropped, remembered so a duplicate push doesn't queue it again. */
 type Finished = { deliveredAt: number };
 type Row<Message> = Pending<Message> | Finished;
@@ -90,11 +91,50 @@ export class HookDeliveryQueue<Message> {
    * @param messageId The provider's id for the message, which a duplicate push repeats.
    * @param message What `run()` hands the delivery callback.
    * @param now When the message is first due.
+   * @param bytes Optional payload size to include in pending capacity accounting.
    */
-  enqueue(hookKey: string, messageId: string, message: Message, now: number): void {
+  enqueue(hookKey: string, messageId: string, message: Message, now: number, bytes?: number): void {
+    this.restore(hookKey, messageId, { message, attempts: 0, at: now, bytes });
+  }
+
+  /** Import a pending delivery or completed receipt from an earlier storage layout, once. */
+  restore(hookKey: string, messageId: string, row: Row<Message>): void {
     this.#index();
     const key = rowKey(hookKey, messageId);
-    if (this.#kv.get(key) === undefined) this.#putPending(key, { message, attempts: 0, at: now });
+    if (this.#kv.get(key) !== undefined) return;
+    if ("deliveredAt" in row) this.#finish(key, row.deliveredAt);
+    else this.#putPending(key, row);
+  }
+
+  /** Whether a delivery is already pending or remembered as finished. */
+  has(hookKey: string, messageId: string): boolean {
+    return this.#kv.get(rowKey(hookKey, messageId)) !== undefined;
+  }
+
+  /** Record a late acknowledgement from a timed-out attempt, if the delivery is still pending. */
+  acknowledge(hookKey: string, messageId: string, now: number): void {
+    const key = rowKey(hookKey, messageId);
+    const row = this.#kv.get<Row<Message>>(key);
+    if (row && !("deliveredAt" in row)) this.#finish(key, now);
+  }
+
+  /** Pending counts and recorded payload bytes for admission and status. */
+  pendingStats(): { pending: number; retrying: number; bytes: number } {
+    this.#index();
+    const stats = { pending: 0, retrying: 0, bytes: 0 };
+    for (const [entry, index] of this.#kv.list<PendingIndex | true>({ prefix: DUE })) {
+      let pending = index;
+      if (pending === true) {
+        const { key, time } = entryRow(DUE, entry);
+        const row = this.#kv.get<Row<Message>>(key);
+        if (!row || "deliveredAt" in row || row.at !== time) continue;
+        pending = { attempts: row.attempts, bytes: row.bytes ?? 0 };
+      }
+      stats.pending++;
+      if (pending.attempts > 0) stats.retrying++;
+      stats.bytes += pending.bytes;
+    }
+    return stats;
   }
 
   /**
@@ -191,7 +231,7 @@ export class HookDeliveryQueue<Message> {
 
   #putPending(key: string, row: Pending<Message>): void {
     this.#kv.put<Pending<Message>>(key, row);
-    this.#kv.put(entryKey(DUE, row.at, key), true);
+    this.#kv.put(entryKey(DUE, row.at, key), { attempts: row.attempts, bytes: row.bytes ?? 0 });
   }
 
   /** Finish pending row `key`, remembering it until the dedupe window has passed. */

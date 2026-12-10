@@ -6,7 +6,9 @@ import {
   SELF,
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { hashWebhookApiKey, notificationReceiverName } from "../../src/notifications-webhook.js";
+import { HookDeliveryQueue } from "@gadgets/gatekeeper-kit/hook-delivery-queue";
+import type { CloudflareNotificationReceiver } from "../../src/notifications.js";
+import { hashWebhookApiKey, notificationReceiverName, parseNotificationWebhook } from "../../src/notifications-webhook.js";
 import type { CloudflareNotificationPolicySettings } from "../../src/types.js";
 import type { NotificationTestHooks } from "../worker.js";
 const accountId = "a".repeat(32);
@@ -107,10 +109,15 @@ async function sendAlert(stub: Awaited<ReturnType<typeof setup>>, body = payload
   return status;
 }
 async function retryPending(stub: Awaited<ReturnType<typeof setup>>) {
-  await runInDurableObject(stub, (_instance, state) => {
-    state.storage.sql.exec("UPDATE notification_deliveries SET next_attempt = 0");
+  await runInDurableObject<CloudflareNotificationReceiver, void>(stub, async (instance, state) => {
+    const time = Math.max(Date.now(), await state.storage.getAlarm() ?? 0);
+    const now = vi.spyOn(Date, "now").mockReturnValue(time);
+    try {
+      await instance.deliverPending();
+    } finally {
+      now.mockRestore();
+    }
   });
-  await runDurableObjectAlarm(stub);
 }
 async function enableAdditionalHook(name: string) {
   const stub = env.NOTIFICATION_RECEIVER.getByName(name);
@@ -315,7 +322,7 @@ it("accepts durably and retries authorization and callback failures without ANS 
   await setGadgetBehavior();
   await retryPending(stub);
   expect(await receivedAlerts()).toEqual(attempted);
-  expect(await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm())).toBeNull();
+  expect(await stub.getStatus()).toMatchObject({ pendingDeliveries: 0, retryingDeliveries: 0 });
 });
 
 it("does not retrigger a successful subscriber when ANS retries a partial failure", async () => {
@@ -552,7 +559,7 @@ it("cancels pending cleanup on disconnect and ignores a stale alarm", async () =
   expect(await stub.getStatus()).toMatchObject({ suspended: true, installed: false, policies: [] });
 });
 
-it("clears a late successful receipt after disabling its hook", async () => {
+it("does not restore pending work when a disabled hook finishes a late callback", async () => {
   const stub = await setup("disable-race");
   vi.stubGlobal(
     "fetch",
@@ -573,12 +580,7 @@ it("clears a late successful receipt after disabling its hook", async () => {
   await env.NOTIFICATION_TEST_HOOKS.releaseCallback();
   expect(await delivery).toBe(204);
   await disabled;
-  const receipts = await runInDurableObject(
-    stub,
-    (_instance, state) =>
-      state.storage.sql.exec("SELECT COUNT(*) AS count FROM notification_receipts").one().count,
-  );
-  expect(receipts).toBe(0);
+  expect(await stub.getStatus()).toMatchObject({ subscribers: 0, pendingDeliveries: 0 });
 });
 
 it("rejects delivery when notification credentials are removed", async () => {
@@ -1329,19 +1331,54 @@ it("retains accepted work across receiver restart", async () => {
 it("rejects over-capacity enqueue without acknowledging lost work", async () => {
   const stub = await setup("bounded-handoff");
   await sendAlert(stub);
+  const notification = await parseNotificationWebhook(payload, accountId);
   await runInDurableObject(stub, (_instance, state) => {
+    const queue = new HookDeliveryQueue(state.storage.kv, () => {});
     for (let i = 0; i < 1000; ++i)
-      state.storage.sql.exec(
-        "INSERT INTO notification_deliveries VALUES (?, ?, ?, 0, ?)",
-        `queued-${i}`,
-        "hook-1",
-        payload,
-        Date.now() + 60_000,
-      );
+      queue.enqueue("hook-1", `queued-${i}`, notification, Date.now() + 60_000);
   });
   const body = JSON.stringify({ ...JSON.parse(payload), ts: 1234567891 });
   expect(await stub.receiveWebhook(secret, "application/json", body)).toBe(503);
   expect(await stub.getStatus()).toMatchObject({ pendingDeliveries: 1000 });
+});
+
+it("enforces the byte budget without charging for an already accepted event", async () => {
+  const stub = await setup("byte-bounded-handoff");
+  const notification = await parseNotificationWebhook(payload, accountId);
+  await runInDurableObject(stub, (_instance, state) => {
+    const queue = new HookDeliveryQueue(state.storage.kv, () => {});
+    queue.enqueue("hook-1", notification.id, notification, Date.now() + 60_000, 16 * 1024 * 1024);
+  });
+  expect(await stub.receiveWebhook(secret, "application/json", payload)).toBe(204);
+  const different = JSON.stringify({ ...JSON.parse(payload), ts: 1234567891 });
+  expect(await stub.receiveWebhook(secret, "application/json", different)).toBe(503);
+  expect(await stub.getStatus()).toMatchObject({ pendingDeliveries: 1 });
+});
+
+it("migrates an accepted delivery and a recent receipt from the old receiver", async () => {
+  const stub = await setup("migrate-deliveries");
+  const queued = await parseNotificationWebhook(payload, accountId);
+  const duplicate = JSON.stringify({ ...JSON.parse(payload), ts: 1234567891 });
+  const receipt = await parseNotificationWebhook(duplicate, accountId);
+  await runInDurableObject(stub, (_instance, state) => {
+    state.storage.kv.delete("deliveryQueueReady");
+    state.storage.sql.exec(`CREATE TABLE notification_receipts (
+      notification_id TEXT, hook_id TEXT, delivered_at INTEGER)`);
+    state.storage.sql.exec(`CREATE TABLE notification_deliveries (
+      notification_id TEXT, hook_id TEXT, notification TEXT, attempts INTEGER, next_attempt INTEGER)`);
+    state.storage.sql.exec(
+      "INSERT INTO notification_receipts VALUES (?, ?, ?)", receipt.id, "hook-1", Date.now(),
+    );
+    state.storage.sql.exec(
+      "INSERT INTO notification_deliveries VALUES (?, ?, ?, ?, ?)",
+      queued.id, "hook-1", JSON.stringify(queued), 1, Date.now(),
+    );
+  });
+  expect(await stub.receiveWebhook(secret, "application/json", duplicate)).toBe(204);
+  expect(await stub.getStatus()).toMatchObject({ pendingDeliveries: 1, retryingDeliveries: 1 });
+  await stub.deliverPending();
+  expect(await receivedAlerts()).toEqual([expect.objectContaining({ id: queued.id })]);
+  expect(await stub.getStatus()).toMatchObject({ pendingDeliveries: 0 });
 });
 
 it("durably retries a disconnected account's transient provider cleanup failure", async () => {
@@ -1434,7 +1471,7 @@ it("finishes disconnect after a lost webhook deletion response and receiver rest
   });
 });
 
-it("bounds a hanging handoff without blocking disable or losing its durable retry", async () => {
+it("bounds a hanging handoff and remembers a late success without redelivery", async () => {
   const stub = await setup("handoff-timeout", "test_alert", "hook-1", false, false);
   await env.NOTIFICATION_TEST_HOOKS.blockCallback();
   expect(await stub.receiveWebhook(secret, "application/json", payload)).toBe(204);
@@ -1443,10 +1480,12 @@ it("bounds a hanging handoff without blocking disable or losing its durable retr
     await env.NOTIFICATION_TEST_HOOKS.waitUntilCallbackBlocked();
     await delivery;
     expect(await stub.getStatus()).toMatchObject({ pendingDeliveries: 1, retryingDeliveries: 1 });
-    await stub.disable("hook-1", "test_alert");
   } finally {
     await env.NOTIFICATION_TEST_HOOKS.releaseCallback();
   }
+  await expect.poll(async () => (await stub.getStatus()).pendingDeliveries).toBe(0);
+  expect(await sendAlert(stub)).toBe(204);
+  expect(await receivedAlerts()).toHaveLength(1);
 }, 15_000);
 
 it("pauses accepted handoffs after grant expiry and resumes after reauthorization", async () => {
