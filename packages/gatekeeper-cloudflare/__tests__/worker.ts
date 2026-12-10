@@ -92,6 +92,8 @@ const releasesLog: { submitted: { id: number; description: ActionDescription }[]
 /** Stands in for the overseer's queue: records submissions and observations, authorizing all. */
 class ReleasesTestQueue extends RpcTarget implements ApprovalQueue {
   async getFetcher(): Promise<Fetcher> { throw new Error("Unexpected session fetcher"); }
+  async getBranch(): Promise<never> { throw new Error("Unexpected branch"); }
+  async holdsAction(): Promise<never> { throw new Error("Unexpected action lookup"); }
   async requireLive(): Promise<void> {}
   async watchSession(): Promise<never> { throw new Error("Unexpected session watcher"); }
   async getExecutionId(): Promise<undefined> { return undefined; }
